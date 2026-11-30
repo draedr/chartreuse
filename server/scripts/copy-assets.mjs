@@ -1,4 +1,5 @@
-// Copies non-TS assets (SQL migrations) into dist so `node dist/index.js` works.
+// Copies non-TS assets (SQL migrations incl. the FTS DDL) into dist so
+// `node dist/index.js` and drizzle's migrator work in production.
 import { cpSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';

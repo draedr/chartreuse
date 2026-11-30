@@ -150,7 +150,9 @@ export interface ImportStatus {
 export interface Settings {
   watchCardsDir: string;
   watchLorebooksDir: string;
-  rescanIntervalSec: number;
+  /** Cron expressions for the periodic full scans of each watch folder. */
+  scanCronCards: string;
+  scanCronLorebooks: string;
   /** Render markdown/HTML in card fields and chat messages (off by default). */
   renderHtml: boolean;
   counts: {

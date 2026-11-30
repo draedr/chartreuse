@@ -1,6 +1,8 @@
-import type { Db } from '../db/connection.js';
+import { and, eq, sql } from 'drizzle-orm';
 import { hashPayload, sha256, stableStringify } from './hash.js';
 import type { NormalizedCharacter, NormalizedLorebook } from './normalize.js';
+import * as schema from '../db/schema.js';
+import type { Db } from '../db/connection.js';
 
 export interface CharacterMeta {
   sourceHash: string;
@@ -30,8 +32,8 @@ export interface ImportFileRow {
   entity_id: number | null;
   status: 'imported' | 'duplicate' | 'updated' | 'quarantined' | 'deleted';
   error: string | null;
-  first_seen_at: string;
-  last_processed_at: string;
+  first_seen_at: Date;
+  last_processed_at: Date;
 }
 
 /** Hash for an embedded book, salted with the parent card's hash so two
@@ -42,125 +44,158 @@ export function embeddedBookHash(parentSourceHash: string, bookRaw: unknown): st
 
 export { hashPayload };
 
+/** The tsvector expressions per column, in ts_rank_cd weight order.
+ *  unaccent() is a text→text dictionary wrapper, so the whole weighted
+ *  vector is built with to_tsvector('unaccent_simple', …) — which already strips
+ *  diacritics only via the config, so we instead unaccent each text input
+ *  before tokenizing. */
+const CHARACTER_TSV_WEIGHTS = `
+      setweight(to_tsvector('unaccent_simple', coalesce(unaccent(c.name), '')), 'A')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent(c.creator), '')), 'B')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent((select string_agg(t.name, ' ')
+            from character_tags ct join tags t on t.id = ct.tag_id
+            where ct.character_id = c.id)), '')), 'A')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent(c.description), '')), 'B')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent(c.personality), '')), 'C')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent(c.scenario), '')), 'C')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent(c.first_mes), '')), 'C')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent(c.mes_example), '')), 'D')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent((select string_agg(g.content, E'\\n')
+            from alternate_greetings g where g.character_id = c.id)), '')), 'D')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent(c.creator_notes), '')), 'C')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent(c.system_prompt), '')), 'D')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent(c.post_history_instructions), '')), 'D')`;
+
+const LOREBOOK_TSV = `
+      setweight(to_tsvector('unaccent_simple', coalesce(unaccent(lb.name), '')), 'A')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent(lb.description), '')), 'C')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent((select string_agg(ek.key, ' ')
+            from entry_keys ek join lorebook_entries le on le.id = ek.entry_id
+            where le.lorebook_id = lb.id)), '')), 'A')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent((select string_agg(le.content, E'\\n')
+            from lorebook_entries le where le.lorebook_id = lb.id)), '')), 'D')
+    || setweight(to_tsvector('unaccent_simple', coalesce(unaccent((select string_agg(le.comment, E'\\n')
+            from lorebook_entries le where le.lorebook_id = lb.id)), '')), 'D')`;
+
 /**
- * All database writes live here. Every entity write rewrites the entity's FTS
- * row inside the same transaction (single code path, no trigger drift); the
- * schema's AFTER DELETE triggers cover delete/cascade paths.
+ * All database writes live here. Every entity write rewrites the entity's
+ * `search_tsv` column inside the same transaction (single code path, no
+ * trigger drift). Deletes rely on ON DELETE CASCADE — the tsvector column
+ * dies with its row.
  */
 export class Repository {
-  constructor(private readonly db: Db) {}
+  constructor(private readonly dbx: Db) {}
 
-  transaction<T>(fn: () => T): T {
-    return this.db.transaction(fn)();
+  transaction<T>(
+    fn: (tx: Parameters<Parameters<Db['db']['transaction']>[0]>[0]) => Promise<T>,
+  ): Promise<T> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return this.dbx.db.transaction(fn as any);
   }
 
   // ---------- lookups ----------
 
-  findCharacterIdByHash(sourceHash: string): number | undefined {
-    const row = this.db
-      .prepare('SELECT id FROM characters WHERE source_hash = ?')
-      .get(sourceHash) as { id: number } | undefined;
-    return row?.id;
+  async findCharacterIdByHash(sourceHash: string): Promise<number | undefined> {
+    const row = await this.dbx.db
+      .select({ id: schema.characters.id })
+      .from(schema.characters)
+      .where(eq(schema.characters.sourceHash, sourceHash))
+      .limit(1);
+    return row[0]?.id;
   }
 
   /** Matches on the original file bytes (image + embedded card together).
    *  Used by the frontend upload dedup: byte-identical files are skipped. */
-  findCharacterIdByOriginalHash(originalHash: string): number | undefined {
-    const row = this.db
-      .prepare('SELECT id FROM characters WHERE original_hash = ? LIMIT 1')
-      .get(originalHash) as { id: number } | undefined;
-    return row?.id;
+  async findCharacterIdByOriginalHash(originalHash: string): Promise<number | undefined> {
+    const row = await this.dbx.db
+      .select({ id: schema.characters.id })
+      .from(schema.characters)
+      .where(eq(schema.characters.originalHash, originalHash))
+      .limit(1);
+    return row[0]?.id;
   }
 
-  findLorebookIdByHash(sourceHash: string): number | undefined {
-    const row = this.db
-      .prepare('SELECT id FROM lorebooks WHERE source_hash = ?')
-      .get(sourceHash) as { id: number } | undefined;
-    return row?.id;
+  async findLorebookIdByHash(sourceHash: string): Promise<number | undefined> {
+    const row = await this.dbx.db
+      .select({ id: schema.lorebooks.id })
+      .from(schema.lorebooks)
+      .where(eq(schema.lorebooks.sourceHash, sourceHash))
+      .limit(1);
+    return row[0]?.id;
   }
 
-  getImportFile(path: string): ImportFileRow | undefined {
-    return this.db.prepare('SELECT * FROM import_files WHERE path = ?').get(path) as
-      | ImportFileRow
-      | undefined;
+  async getImportFile(path: string): Promise<ImportFileRow | undefined> {
+    const rows = await this.dbx.db
+      .select()
+      .from(schema.importFiles)
+      .where(eq(schema.importFiles.path, path));
+    const r = rows[0];
+    if (!r) return undefined;
+    // Drizzle returns camelCase keys; map to the snake_case row shape.
+    return {
+      id: r.id,
+      path: r.path,
+      kind: r.kind as ImportFileRow['kind'],
+      file_hash: r.fileHash,
+      source_hash: r.sourceHash,
+      entity_type: r.entityType as ImportFileRow['entity_type'],
+      entity_id: r.entityId,
+      status: r.status as ImportFileRow['status'],
+      error: r.error,
+      first_seen_at: r.firstSeenAt,
+      last_processed_at: r.lastProcessedAt,
+    };
+  }
+
+  async listActiveImportFiles(): Promise<{ path: string; kind: string }[]> {
+    return this.dbx.db
+      .select({ path: schema.importFiles.path, kind: schema.importFiles.kind })
+      .from(schema.importFiles)
+      .where(sql`${schema.importFiles.status} <> 'deleted'`);
   }
 
   // ---------- characters ----------
 
-  insertCharacter(c: NormalizedCharacter, meta: CharacterMeta): number {
-    const result = this.db
-      .prepare(
-        `INSERT INTO characters (
-           name, description, personality, scenario, first_mes, mes_example,
-           creator_notes, system_prompt, post_history_instructions, creator,
-           character_version, spec, spec_version, extensions_json, raw_json,
-           source_hash, original_hash, original_ext, original_filename, has_avatar,
-           text_length
-         ) VALUES (
-           @name, @description, @personality, @scenario, @firstMes, @mesExample,
-           @creatorNotes, @systemPrompt, @postHistoryInstructions, @creator,
-           @characterVersion, @spec, @specVersion, @extensionsJson, @rawJson,
-           @sourceHash, @originalHash, @originalExt, @originalFilename, @hasAvatar,
-           @textLength
-         )`,
-      )
-      .run({
-        ...this.characterParams(c),
-        sourceHash: meta.sourceHash,
-        originalHash: meta.originalHash,
-        originalExt: meta.originalExt,
-        originalFilename: meta.originalFilename,
-        hasAvatar: meta.hasAvatar ? 1 : 0,
-      });
-    const id = Number(result.lastInsertRowid);
-    this.writeCharacterChildren(id, c, meta.sourceHash);
-    this.reindexCharacterFts(id);
-    return id;
+  async insertCharacter(c: NormalizedCharacter, meta: CharacterMeta): Promise<number> {
+    return this.transaction(async (tx) => {
+      const inserted = await tx
+        .insert(schema.characters)
+        .values(this.characterValues(c, meta))
+        .returning({ id: schema.characters.id });
+      const id = inserted[0]!.id;
+      await this.writeCharacterChildren(tx, id, c, meta.sourceHash);
+      await this.reindexCharacterFts(tx, id);
+      return id;
+    });
   }
 
-  updateCharacter(id: number, c: NormalizedCharacter, meta: CharacterMeta): void {
-    this.db
-      .prepare(
-        `UPDATE characters SET
-           name = @name, description = @description, personality = @personality,
-           scenario = @scenario, first_mes = @firstMes, mes_example = @mesExample,
-           creator_notes = @creatorNotes, system_prompt = @systemPrompt,
-           post_history_instructions = @postHistoryInstructions, creator = @creator,
-           character_version = @characterVersion, spec = @spec,
-           spec_version = @specVersion, extensions_json = @extensionsJson,
-           raw_json = @rawJson, source_hash = @sourceHash,
-           original_hash = @originalHash, original_ext = @originalExt,
-           original_filename = @originalFilename,
-           has_avatar = @hasAvatar, text_length = @textLength,
-           updated_at = datetime('now')
-         WHERE id = @id`,
-      )
-      .run({
-        ...this.characterParams(c),
-        id,
-        sourceHash: meta.sourceHash,
-        originalHash: meta.originalHash,
-        originalExt: meta.originalExt,
-        originalFilename: meta.originalFilename,
-        hasAvatar: meta.hasAvatar ? 1 : 0,
-      });
-    // Replace children wholesale (greetings, tags, embedded book).
-    this.db.prepare('DELETE FROM alternate_greetings WHERE character_id = ?').run(id);
-    this.db.prepare('DELETE FROM character_tags WHERE character_id = ?').run(id);
-    this.db
-      .prepare("DELETE FROM lorebooks WHERE character_id = ? AND origin = 'embedded'")
-      .run(id);
-    this.writeCharacterChildren(id, c, meta.sourceHash);
-    this.reindexCharacterFts(id);
+  async updateCharacter(id: number, c: NormalizedCharacter, meta: CharacterMeta): Promise<void> {
+    await this.transaction(async (tx) => {
+      await tx
+        .update(schema.characters)
+        .set({ ...this.characterValues(c, meta), updatedAt: new Date() })
+        .where(eq(schema.characters.id, id));
+      // Replace children wholesale (greetings, tags, embedded book).
+      await tx.delete(schema.alternateGreetings).where(eq(schema.alternateGreetings.characterId, id));
+      await tx.delete(schema.characterTags).where(eq(schema.characterTags.characterId, id));
+      await tx
+        .delete(schema.lorebooks)
+        .where(and(eq(schema.lorebooks.characterId, id), eq(schema.lorebooks.origin, 'embedded')));
+      await this.writeCharacterChildren(tx, id, c, meta.sourceHash);
+      await this.reindexCharacterFts(tx, id);
+    });
   }
 
-  deleteCharacter(id: number): boolean {
-    const res = this.db.prepare('DELETE FROM characters WHERE id = ?').run(id);
-    return res.changes > 0;
+  async deleteCharacter(id: number): Promise<boolean> {
+    const res = await this.dbx.db
+      .delete(schema.characters)
+      .where(eq(schema.characters.id, id))
+      .returning({ id: schema.characters.id });
+    return res.length > 0;
   }
 
-  private characterParams(c: NormalizedCharacter) {
-    // Mirrors the backfill in 002_text_length.sql: prompt-relevant text only.
+  private characterValues(c: NormalizedCharacter, meta: CharacterMeta) {
+    // Mirrors the prompt-relevant text only (creator_notes excluded).
     const textLength = [
       c.description,
       c.personality,
@@ -172,7 +207,6 @@ export class Repository {
       ...c.alternateGreetings,
     ].reduce((n, s) => n + s.length, 0);
     return {
-      textLength,
       name: c.name,
       description: c.description,
       personality: c.personality,
@@ -188,32 +222,48 @@ export class Repository {
       specVersion: c.specVersion,
       extensionsJson: JSON.stringify(c.extensions),
       rawJson: JSON.stringify(c.raw),
+      sourceHash: meta.sourceHash,
+      originalHash: meta.originalHash,
+      originalExt: meta.originalExt,
+      originalFilename: meta.originalFilename,
+      hasAvatar: meta.hasAvatar,
+      textLength,
     };
   }
 
-  private writeCharacterChildren(
+  private async writeCharacterChildren(
+    tx: Parameters<Parameters<Db["db"]["transaction"]>[0]>[0],
     id: number,
     c: NormalizedCharacter,
     sourceHash: string,
-  ): void {
-    const insGreeting = this.db.prepare(
-      'INSERT INTO alternate_greetings (character_id, position, content) VALUES (?, ?, ?)',
-    );
-    c.alternateGreetings.forEach((g, i) => insGreeting.run(id, i, g));
+  ): Promise<void> {
+    if (c.alternateGreetings.length > 0) {
+      await tx.insert(schema.alternateGreetings).values(
+        c.alternateGreetings.map((content, position) => ({ characterId: id, position, content })),
+      );
+    }
 
-    const insTag = this.db.prepare('INSERT OR IGNORE INTO tags (name) VALUES (?)');
-    const getTag = this.db.prepare('SELECT id FROM tags WHERE name = ?');
-    const linkTag = this.db.prepare(
-      'INSERT OR IGNORE INTO character_tags (character_id, tag_id) VALUES (?, ?)',
-    );
     for (const tag of c.tags) {
-      insTag.run(tag);
-      const { id: tagId } = getTag.get(tag) as { id: number };
-      linkTag.run(id, tagId);
+      // Insert-or-ignore on the case-insensitive tag unique index (raw SQL:
+      // drizzle can't target a functional unique index via onConflictDoNothing).
+      await tx.execute(
+        sql`insert into tags (name) values (${tag})
+            on conflict (lower(name)) do nothing`,
+      );
+      const tagRow = await tx.execute<{ id: number }>(
+        sql`select id from tags where lower(name) = lower(${tag}) limit 1`,
+      );
+      const tagId = tagRow.rows[0]?.id;
+      if (tagId !== undefined) {
+        await tx
+          .insert(schema.characterTags)
+          .values({ characterId: id, tagId })
+          .onConflictDoNothing();
+      }
     }
 
     if (c.book) {
-      this.insertLorebook(c.book, {
+      await this.insertLorebookWith(tx, c.book, {
         sourceHash: embeddedBookHash(sourceHash, c.book.raw),
         origin: 'embedded',
         characterId: id,
@@ -225,266 +275,260 @@ export class Repository {
 
   // ---------- lorebooks ----------
 
-  insertLorebook(lb: NormalizedLorebook, meta: LorebookMeta): number {
-    const result = this.db
-      .prepare(
-        `INSERT INTO lorebooks (
-           name, description, origin, character_id, scan_depth, token_budget,
-           recursive_scanning, extensions_json, raw_json, source_hash,
-           original_hash, original_filename
-         ) VALUES (
-           @name, @description, @origin, @characterId, @scanDepth, @tokenBudget,
-           @recursiveScanning, @extensionsJson, @rawJson, @sourceHash,
-           @originalHash, @originalFilename
-         )`,
-      )
-      .run({ ...this.lorebookParams(lb), ...this.lorebookMetaParams(meta) });
-    const id = Number(result.lastInsertRowid);
-    this.writeLorebookEntries(id, lb);
-    this.reindexLorebookFts(id);
+  async insertLorebook(lb: NormalizedLorebook, meta: LorebookMeta): Promise<number> {
+    return this.transaction(async (tx) => this.insertLorebookWith(tx, lb, meta));
+  }
+
+  private async insertLorebookWith(
+    tx: Parameters<Parameters<Db["db"]["transaction"]>[0]>[0],
+    lb: NormalizedLorebook,
+    meta: LorebookMeta,
+  ): Promise<number> {
+    const inserted = await tx
+      .insert(schema.lorebooks)
+      .values(this.lorebookValues(lb, meta))
+      .returning({ id: schema.lorebooks.id });
+    const id = inserted[0]!.id;
+    await this.writeLorebookEntries(tx, id, lb);
+    await this.reindexLorebookFts(tx, id);
     return id;
   }
 
-  updateLorebook(id: number, lb: NormalizedLorebook, meta: LorebookMeta): void {
-    this.db
-      .prepare(
-        `UPDATE lorebooks SET
-           name = @name, description = @description, origin = @origin,
-           character_id = @characterId, scan_depth = @scanDepth,
-           token_budget = @tokenBudget, recursive_scanning = @recursiveScanning,
-           extensions_json = @extensionsJson, raw_json = @rawJson,
-           source_hash = @sourceHash, original_hash = @originalHash,
-           original_filename = @originalFilename,
-           updated_at = datetime('now')
-         WHERE id = @id`,
-      )
-      .run({ ...this.lorebookParams(lb), ...this.lorebookMetaParams(meta), id });
-    this.db.prepare('DELETE FROM lorebook_entries WHERE lorebook_id = ?').run(id);
-    this.writeLorebookEntries(id, lb);
-    this.reindexLorebookFts(id);
+  async updateLorebook(id: number, lb: NormalizedLorebook, meta: LorebookMeta): Promise<void> {
+    await this.transaction(async (tx) => {
+      await tx
+        .update(schema.lorebooks)
+        .set({ ...this.lorebookValues(lb, meta), updatedAt: new Date() })
+        .where(eq(schema.lorebooks.id, id));
+      await tx.delete(schema.lorebookEntries).where(eq(schema.lorebookEntries.lorebookId, id));
+      await this.writeLorebookEntries(tx, id, lb);
+      await this.reindexLorebookFts(tx, id);
+    });
   }
 
-  deleteLorebook(id: number): boolean {
-    const res = this.db.prepare('DELETE FROM lorebooks WHERE id = ?').run(id);
-    return res.changes > 0;
+  async deleteLorebook(id: number): Promise<boolean> {
+    const res = await this.dbx.db
+      .delete(schema.lorebooks)
+      .where(eq(schema.lorebooks.id, id))
+      .returning({ id: schema.lorebooks.id });
+    return res.length > 0;
   }
 
-  private lorebookParams(lb: NormalizedLorebook) {
+  private lorebookValues(lb: NormalizedLorebook, meta: LorebookMeta) {
     return {
       name: lb.name,
       description: lb.description,
-      scanDepth: lb.scanDepth,
-      tokenBudget: lb.tokenBudget,
-      recursiveScanning:
-        lb.recursiveScanning === null ? null : lb.recursiveScanning ? 1 : 0,
-      extensionsJson: JSON.stringify(lb.extensions),
-      rawJson: JSON.stringify(lb.raw),
-    };
-  }
-
-  private lorebookMetaParams(meta: LorebookMeta) {
-    return {
       origin: meta.origin,
       characterId: meta.characterId,
+      scanDepth: lb.scanDepth,
+      tokenBudget: lb.tokenBudget,
+      recursiveScanning: lb.recursiveScanning,
+      extensionsJson: JSON.stringify(lb.extensions),
+      rawJson: JSON.stringify(lb.raw),
       sourceHash: meta.sourceHash,
       originalHash: meta.originalHash,
       originalFilename: meta.originalFilename,
     };
   }
 
-  private writeLorebookEntries(id: number, lb: NormalizedLorebook): void {
-    const insEntry = this.db.prepare(
-      `INSERT INTO lorebook_entries (
-         lorebook_id, position_idx, source_uid, content, comment, enabled,
-         constant, selective, insertion_order, insert_position, case_sensitive,
-         priority, probability, keys_json, secondary_keys_json, extensions_json
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const insKey = this.db.prepare(
-      'INSERT OR IGNORE INTO entry_keys (entry_id, key, secondary) VALUES (?, ?, ?)',
-    );
-    lb.entries.forEach((e, i) => {
-      const res = insEntry.run(
-        id,
-        i,
-        e.sourceUid,
-        e.content,
-        e.comment,
-        e.enabled ? 1 : 0,
-        e.constant ? 1 : 0,
-        e.selective ? 1 : 0,
-        e.insertionOrder,
-        e.insertPosition,
-        e.caseSensitive === null ? null : e.caseSensitive ? 1 : 0,
-        e.priority,
-        e.probability,
-        JSON.stringify(e.keys),
-        JSON.stringify(e.secondaryKeys),
-        JSON.stringify(e.extensions),
-      );
-      const entryId = Number(res.lastInsertRowid);
-      for (const k of e.keys) insKey.run(entryId, k, 0);
-      for (const k of e.secondaryKeys) insKey.run(entryId, k, 1);
-    });
+  private async writeLorebookEntries(
+    tx: Parameters<Parameters<Db["db"]["transaction"]>[0]>[0],
+    id: number,
+    lb: NormalizedLorebook,
+  ): Promise<void> {
+    for (const [i, e] of lb.entries.entries()) {
+      const inserted = await tx
+        .insert(schema.lorebookEntries)
+        .values({
+          lorebookId: id,
+          positionIdx: i,
+          sourceUid: e.sourceUid,
+          content: e.content,
+          comment: e.comment,
+          enabled: e.enabled,
+          constant: e.constant,
+          selective: e.selective,
+          insertionOrder: e.insertionOrder,
+          insertPosition: e.insertPosition,
+          caseSensitive: e.caseSensitive,
+          priority: e.priority,
+          probability: e.probability,
+          keysJson: JSON.stringify(e.keys),
+          secondaryKeysJson: JSON.stringify(e.secondaryKeys),
+          extensionsJson: JSON.stringify(e.extensions),
+        })
+        .returning({ id: schema.lorebookEntries.id });
+      const entryId = inserted[0]!.id;
+      for (const k of e.keys) {
+        await tx
+          .insert(schema.entryKeys)
+          .values({ entryId, key: k, secondary: false })
+          .onConflictDoNothing();
+      }
+      for (const k of e.secondaryKeys) {
+        await tx
+          .insert(schema.entryKeys)
+          .values({ entryId, key: k, secondary: true })
+          .onConflictDoNothing();
+      }
+    }
   }
 
   // ---------- FTS ----------
 
-  reindexCharacterFts(id: number): void {
-    this.db.prepare('DELETE FROM characters_fts WHERE rowid = ?').run(id);
-    this.db
-      .prepare(
-        `INSERT INTO characters_fts (
-           rowid, name, creator, tags, description, personality, scenario,
-           first_mes, mes_example, alternate_greetings, creator_notes,
-           system_prompt, post_history_instructions
-         )
-         SELECT c.id, c.name, c.creator,
-           COALESCE((SELECT group_concat(t.name, ' ')
-                     FROM character_tags ct JOIN tags t ON t.id = ct.tag_id
-                     WHERE ct.character_id = c.id), ''),
-           c.description, c.personality, c.scenario, c.first_mes, c.mes_example,
-           COALESCE((SELECT group_concat(g.content, char(10))
-                     FROM alternate_greetings g WHERE g.character_id = c.id), ''),
-           c.creator_notes, c.system_prompt, c.post_history_instructions
-         FROM characters c WHERE c.id = ?`,
-      )
-      .run(id);
+  private async reindexCharacterFts(tx: Parameters<Parameters<Db["db"]["transaction"]>[0]>[0], id: number): Promise<void> {
+    await tx.execute(
+      sql.raw(
+        `update characters c set search_tsv = (` +
+          CHARACTER_TSV_WEIGHTS +
+          `) where c.id = ${id}`,
+      ),
+    );
   }
 
-  reindexLorebookFts(id: number): void {
-    this.db.prepare('DELETE FROM lorebooks_fts WHERE rowid = ?').run(id);
-    this.db
-      .prepare(
-        `INSERT INTO lorebooks_fts (rowid, name, description, entry_keys, entry_content, entry_comments)
-         SELECT lb.id, lb.name, lb.description,
-           COALESCE((SELECT group_concat(ek.key, ' ')
-                     FROM entry_keys ek JOIN lorebook_entries le ON le.id = ek.entry_id
-                     WHERE le.lorebook_id = lb.id), ''),
-           COALESCE((SELECT group_concat(le.content, char(10))
-                     FROM lorebook_entries le WHERE le.lorebook_id = lb.id), ''),
-           COALESCE((SELECT group_concat(le.comment, char(10))
-                     FROM lorebook_entries le WHERE le.lorebook_id = lb.id), '')
-         FROM lorebooks lb WHERE lb.id = ?`,
-      )
-      .run(id);
+  private async reindexLorebookFts(tx: Parameters<Parameters<Db["db"]["transaction"]>[0]>[0], id: number): Promise<void> {
+    await tx.execute(
+      sql.raw(
+        `update lorebooks lb set search_tsv = (` +
+          LOREBOOK_TSV +
+          `) where lb.id = ${id}`,
+      ),
+    );
   }
 
-  rebuildFts(): void {
-    this.transaction(() => {
-      this.db.exec('DELETE FROM characters_fts; DELETE FROM lorebooks_fts;');
-      const charIds = this.db.prepare('SELECT id FROM characters').all() as { id: number }[];
-      for (const { id } of charIds) this.reindexCharacterFts(id);
-      const lbIds = this.db.prepare('SELECT id FROM lorebooks').all() as { id: number }[];
-      for (const { id } of lbIds) this.reindexLorebookFts(id);
+  async rebuildFts(): Promise<void> {
+    await this.transaction(async (tx) => {
+      await tx.execute(
+        sql.raw(`update characters c set search_tsv = (` + CHARACTER_TSV_WEIGHTS + `)`),
+      );
+      await tx.execute(
+        sql.raw(`update lorebooks lb set search_tsv = (` + LOREBOOK_TSV + `)`),
+      );
     });
   }
 
   // ---------- personas ----------
-  // User-authored content; instant synchronous writes (no import queue, no FTS).
+  // User-authored content; instant writes (no import queue, no FTS).
 
-  insertPersona(p: {
+  async insertPersona(p: {
     name: string;
     subtitle: string;
     description: string;
     groupId: number | null;
-  }): number {
-    const res = this.db
-      .prepare(
-        'INSERT INTO personas (name, subtitle, description, group_id) VALUES (@name, @subtitle, @description, @groupId)',
-      )
-      .run(p);
-    return Number(res.lastInsertRowid);
+  }): Promise<number> {
+    const res = await this.dbx.db
+      .insert(schema.personas)
+      .values({ name: p.name, subtitle: p.subtitle, description: p.description, groupId: p.groupId })
+      .returning({ id: schema.personas.id });
+    return res[0]!.id;
   }
 
-  updatePersona(
+  async updatePersona(
     id: number,
     p: { name: string; subtitle: string; description: string; groupId: number | null },
-  ): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE personas SET name = @name, subtitle = @subtitle, description = @description,
-           group_id = @groupId, updated_at = datetime('now')
-         WHERE id = @id`,
-      )
-      .run({ ...p, id });
-    return res.changes > 0;
+  ): Promise<boolean> {
+    const res = await this.dbx.db
+      .update(schema.personas)
+      .set({ ...p, updatedAt: new Date() })
+      .where(eq(schema.personas.id, id))
+      .returning({ id: schema.personas.id });
+    return res.length > 0;
   }
 
-  deletePersona(id: number): boolean {
-    return this.db.prepare('DELETE FROM personas WHERE id = ?').run(id).changes > 0;
+  async deletePersona(id: number): Promise<boolean> {
+    const res = await this.dbx.db
+      .delete(schema.personas)
+      .where(eq(schema.personas.id, id))
+      .returning({ id: schema.personas.id });
+    return res.length > 0;
   }
 
-  setPersonaAvatar(id: number, has: boolean): void {
-    this.db
-      .prepare(
-        "UPDATE personas SET has_avatar = ?, updated_at = datetime('now') WHERE id = ?",
-      )
-      .run(has ? 1 : 0, id);
+  async setPersonaAvatar(id: number, has: boolean): Promise<void> {
+    await this.dbx.db
+      .update(schema.personas)
+      .set({ hasAvatar: has, updatedAt: new Date() })
+      .where(eq(schema.personas.id, id));
   }
 
-  addPersonaCharacter(personaId: number, characterId: number): void {
-    this.db
-      .prepare(
-        'INSERT OR IGNORE INTO persona_characters (persona_id, character_id) VALUES (?, ?)',
-      )
-      .run(personaId, characterId);
-    this.db
-      .prepare("UPDATE personas SET updated_at = datetime('now') WHERE id = ?")
-      .run(personaId);
+  private async touchPersona(tx: Parameters<Parameters<Db["db"]["transaction"]>[0]>[0], personaId: number): Promise<void> {
+    await tx
+      .update(schema.personas)
+      .set({ updatedAt: new Date() })
+      .where(eq(schema.personas.id, personaId));
   }
 
-  removePersonaCharacter(personaId: number, characterId: number): boolean {
-    const res = this.db
-      .prepare('DELETE FROM persona_characters WHERE persona_id = ? AND character_id = ?')
-      .run(personaId, characterId);
-    if (res.changes > 0) {
-      this.db
-        .prepare("UPDATE personas SET updated_at = datetime('now') WHERE id = ?")
-        .run(personaId);
-    }
-    return res.changes > 0;
+  async addPersonaCharacter(personaId: number, characterId: number): Promise<void> {
+    await this.transaction(async (tx) => {
+      await tx
+        .insert(schema.personaCharacters)
+        .values({ personaId, characterId })
+        .onConflictDoNothing();
+      await this.touchPersona(tx, personaId);
+    });
   }
 
-  replacePersonaCharacters(personaId: number, characterIds: number[]): void {
-    this.db.prepare('DELETE FROM persona_characters WHERE persona_id = ?').run(personaId);
-    const ins = this.db.prepare(
-      'INSERT OR IGNORE INTO persona_characters (persona_id, character_id) VALUES (?, ?)',
-    );
-    for (const cid of characterIds) ins.run(personaId, cid);
-    this.db
-      .prepare("UPDATE personas SET updated_at = datetime('now') WHERE id = ?")
-      .run(personaId);
+  async removePersonaCharacter(personaId: number, characterId: number): Promise<boolean> {
+    return this.transaction(async (tx) => {
+      const res = await tx
+        .delete(schema.personaCharacters)
+        .where(
+          and(
+            eq(schema.personaCharacters.personaId, personaId),
+            eq(schema.personaCharacters.characterId, characterId),
+          ),
+        )
+        .returning({ personaId: schema.personaCharacters.personaId });
+      if (res.length > 0) await this.touchPersona(tx, personaId);
+      return res.length > 0;
+    });
   }
 
-  insertPersonaGroup(g: { name: string; color: string }): number {
-    const res = this.db
-      .prepare('INSERT INTO persona_groups (name, color) VALUES (@name, @color)')
-      .run(g);
-    return Number(res.lastInsertRowid);
+  async replacePersonaCharacters(personaId: number, characterIds: number[]): Promise<void> {
+    await this.transaction(async (tx) => {
+      await tx
+        .delete(schema.personaCharacters)
+        .where(eq(schema.personaCharacters.personaId, personaId));
+      for (const cid of characterIds) {
+        await tx
+          .insert(schema.personaCharacters)
+          .values({ personaId, characterId: cid })
+          .onConflictDoNothing();
+      }
+      await this.touchPersona(tx, personaId);
+    });
   }
 
-  updatePersonaGroup(id: number, g: { name?: string; color?: string }): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE persona_groups SET
-           name = COALESCE(@name, name), color = COALESCE(@color, color)
-         WHERE id = @id`,
-      )
-      .run({ name: g.name ?? null, color: g.color ?? null, id });
-    return res.changes > 0;
+  async insertPersonaGroup(g: { name: string; color: string }): Promise<number> {
+    const res = await this.dbx.db
+      .insert(schema.personaGroups)
+      .values(g)
+      .returning({ id: schema.personaGroups.id });
+    return res[0]!.id;
   }
 
-  deletePersonaGroup(id: number): boolean {
+  async updatePersonaGroup(id: number, g: { name?: string; color?: string }): Promise<boolean> {
+    const res = await this.dbx.db
+      .update(schema.personaGroups)
+      .set(g)
+      .where(eq(schema.personaGroups.id, id))
+      .returning({ id: schema.personaGroups.id });
+    return res.length > 0;
+  }
+
+  async deletePersonaGroup(id: number): Promise<boolean> {
     // Personas in the group survive; FK sets their group_id to NULL.
-    return this.db.prepare('DELETE FROM persona_groups WHERE id = ?').run(id).changes > 0;
+    const res = await this.dbx.db
+      .delete(schema.personaGroups)
+      .where(eq(schema.personaGroups.id, id))
+      .returning({ id: schema.personaGroups.id });
+    return res.length > 0;
   }
 
   // ---------- chats ----------
   // Uploaded SillyTavern .jsonl backups; the file lives on disk, this row is
   // its metadata. Cascades when the parent character is deleted.
 
-  insertChat(c: {
+  async insertChat(c: {
     characterId: number;
     originalFilename: string;
     userName: string;
@@ -492,36 +536,31 @@ export class Repository {
     createDate: string;
     messageCount: number;
     fileSize: number;
-  }): number {
-    const res = this.db
-      .prepare(
-        `INSERT INTO chats (
-           character_id, original_filename, user_name, character_name,
-           create_date, message_count, file_size
-         ) VALUES (
-           @characterId, @originalFilename, @userName, @characterName,
-           @createDate, @messageCount, @fileSize
-         )`,
-      )
-      .run(c);
-    return Number(res.lastInsertRowid);
+  }): Promise<number> {
+    const res = await this.dbx.db.insert(schema.chats).values(c).returning({ id: schema.chats.id });
+    return res[0]!.id;
   }
 
-  renameChat(id: number, originalFilename: string): boolean {
-    return (
-      this.db
-        .prepare('UPDATE chats SET original_filename = ? WHERE id = ?')
-        .run(originalFilename, id).changes > 0
-    );
+  async renameChat(id: number, originalFilename: string): Promise<boolean> {
+    const res = await this.dbx.db
+      .update(schema.chats)
+      .set({ originalFilename })
+      .where(eq(schema.chats.id, id))
+      .returning({ id: schema.chats.id });
+    return res.length > 0;
   }
 
-  deleteChat(id: number): boolean {
-    return this.db.prepare('DELETE FROM chats WHERE id = ?').run(id).changes > 0;
+  async deleteChat(id: number): Promise<boolean> {
+    const res = await this.dbx.db
+      .delete(schema.chats)
+      .where(eq(schema.chats.id, id))
+      .returning({ id: schema.chats.id });
+    return res.length > 0;
   }
 
   // ---------- import bookkeeping ----------
 
-  upsertImportFile(row: {
+  async upsertImportFile(row: {
     path: string;
     kind: 'card' | 'lorebook';
     fileHash: string;
@@ -530,43 +569,42 @@ export class Repository {
     entityId: number | null;
     status: ImportFileRow['status'];
     error: string | null;
-  }): void {
-    this.db
-      .prepare(
-        `INSERT INTO import_files (path, kind, file_hash, source_hash, entity_type, entity_id, status, error)
-         VALUES (@path, @kind, @fileHash, @sourceHash, @entityType, @entityId, @status, @error)
-         ON CONFLICT(path) DO UPDATE SET
-           kind = excluded.kind, file_hash = excluded.file_hash,
-           source_hash = excluded.source_hash, entity_type = excluded.entity_type,
-           entity_id = excluded.entity_id, status = excluded.status,
-           error = excluded.error, last_processed_at = datetime('now')`,
-      )
-      .run(row);
+  }): Promise<void> {
+    await this.dbx.db
+      .insert(schema.importFiles)
+      .values({ ...row, lastProcessedAt: new Date() })
+      .onConflictDoUpdate({
+        target: schema.importFiles.path,
+        set: {
+          kind: row.kind,
+          fileHash: row.fileHash,
+          sourceHash: row.sourceHash,
+          entityType: row.entityType,
+          entityId: row.entityId,
+          status: row.status,
+          error: row.error,
+          lastProcessedAt: new Date(),
+        },
+      });
   }
 
-  markFileDeleted(path: string): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE import_files SET status = 'deleted', last_processed_at = datetime('now')
-         WHERE path = ? AND status != 'deleted'`,
-      )
-      .run(path);
-    return res.changes > 0;
+  async markFileDeleted(path: string): Promise<boolean> {
+    const res = await this.dbx.db
+      .update(schema.importFiles)
+      .set({ status: 'deleted', lastProcessedAt: new Date() })
+      .where(and(eq(schema.importFiles.path, path), sql`${schema.importFiles.status} <> 'deleted'`))
+      .returning({ id: schema.importFiles.id });
+    return res.length > 0;
   }
 
-  appendLog(row: {
+  async appendLog(row: {
     path: string;
     kind: 'card' | 'lorebook';
     action: string;
     detail: string | null;
     entityType: 'character' | 'lorebook' | null;
     entityId: number | null;
-  }): void {
-    this.db
-      .prepare(
-        `INSERT INTO import_log (path, kind, action, detail, entity_type, entity_id)
-         VALUES (@path, @kind, @action, @detail, @entityType, @entityId)`,
-      )
-      .run(row);
+  }): Promise<void> {
+    await this.dbx.db.insert(schema.importLog).values(row);
   }
 }

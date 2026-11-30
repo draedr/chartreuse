@@ -4,14 +4,12 @@ import path from 'node:path';
 import type { Hono } from 'hono';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/api/app.js';
-import { loadEnvConfig } from '../src/config.js';
-import { openDb, type Db } from '../src/db/connection.js';
-import { migrate } from '../src/db/migrate.js';
+import type { Db } from '../src/db/connection.js';
 import { Storage } from '../src/files/storage.js';
 import { importFile } from '../src/importer/importFile.js';
 import { Repository } from '../src/importer/repository.js';
 import type { AppContext } from '../src/context.js';
-import { fixturePath } from './helpers.js';
+import { createTestDb, fixturePath, stopPostgres } from './helpers.js';
 
 let tmp: string;
 let db: Db;
@@ -41,28 +39,37 @@ const uploadChat = (id: number, content: string, filename = 'chat.jsonl') => {
   return app.request(`/api/characters/${id}/chats`, { method: 'POST', body: form });
 };
 
-beforeAll(() => {
+beforeAll(async () => {
   tmp = mkdtempSync(path.join(tmpdir(), 'chartreuse-chats-'));
   storage = new Storage(path.join(tmp, 'data'));
-  db = openDb(storage.dbPath);
-  migrate(db);
+  db = await createTestDb();
   const repo = new Repository(db);
   const ctx: AppContext = {
     db,
     storage,
     repo,
-    config: { ...loadEnvConfig({}), dataDir: storage.dataDir },
+    config: {
+      port: 3000,
+      databaseUrl: 'postgres://test:test@localhost:5432/test',
+      dataDir: storage.dataDir,
+      watchCardsDir: path.join(tmp, 'watch/cards'),
+      watchLorebooksDir: path.join(tmp, 'watch/lorebooks'),
+      scanCronCards: '*/5 * * * *',
+      scanCronLorebooks: '*/5 * * * *',
+      renderHtml: false,
+    },
   };
   app = buildApp(ctx);
 
-  const imported = importFile({ repo, storage }, fixturePath('v2_card.png'), 'card');
+  const imported = await importFile({ repo, storage }, fixturePath('v2_card.png'), 'card');
   expect(imported.outcome).toBe('imported');
   characterId = imported.entityId!;
 });
 
-afterAll(() => {
-  db.close();
+afterAll(async () => {
+  await db.close();
   rmSync(tmp, { recursive: true, force: true });
+  await stopPostgres();
 });
 
 describe('chats API', () => {
@@ -151,17 +158,10 @@ describe('chats API', () => {
   });
 
   it('cascades when the parent character is deleted', async () => {
-    const card2 = importFile(
-      { repo: new Repository(db), storage },
-      fixturePath('v2_card.png'),
-      'card',
-    );
-    // Same fixture is a duplicate; reuse the existing character id instead.
-    const cid = card2.entityId ?? characterId;
-    const created = await json(await uploadChat(cid, SAMPLE));
+    const created = await json(await uploadChat(characterId, SAMPLE));
     expect(existsSync(storage.chatPath(created.id))).toBe(true);
 
-    const del = await app.request(`/api/characters/${cid}`, { method: 'DELETE' });
+    const del = await app.request(`/api/characters/${characterId}`, { method: 'DELETE' });
     expect(del.status).toBe(200);
     // Row is gone via FK cascade; the API no longer serves it...
     expect((await app.request(`/api/chats/${created.id}`)).status).toBe(404);

@@ -147,7 +147,7 @@ export const api = {
   settings: () => request<Settings>('/api/settings'),
   putSettings: (
     body: Partial<
-      Pick<Settings, 'watchCardsDir' | 'watchLorebooksDir' | 'rescanIntervalSec' | 'renderHtml'>
+      Pick<Settings, 'watchCardsDir' | 'watchLorebooksDir' | 'scanCronCards' | 'scanCronLorebooks' | 'renderHtml'>
     >,
   ) =>
     request<Settings>('/api/settings', {

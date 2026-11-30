@@ -1,7 +1,6 @@
 import { serve } from '@hono/node-server';
 import { loadEnvConfig, applyStoredSettings } from './config.js';
 import { openDb } from './db/connection.js';
-import { migrate } from './db/migrate.js';
 import { Storage } from './files/storage.js';
 import { ImportQueue } from './importer/queue.js';
 import { importUploadedCard } from './importer/importFile.js';
@@ -12,9 +11,9 @@ import type { AppContext } from './context.js';
 
 const envConfig = loadEnvConfig();
 const storage = new Storage(envConfig.dataDir);
-const db = openDb(storage.dbPath);
-migrate(db);
-const config = applyStoredSettings(db, envConfig);
+const db = openDb({ url: envConfig.databaseUrl });
+await db.migrate();
+const config = await applyStoredSettings(db, envConfig);
 const repo = new Repository(db);
 
 const ctx: AppContext = { db, storage, config, repo };
@@ -41,8 +40,7 @@ serve({ fetch: app.fetch, port: config.port }, (info) => {
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     void watcher.close().finally(() => {
-      db.close();
-      process.exit(0);
+      void db.close().finally(() => process.exit(0));
     });
   });
 }

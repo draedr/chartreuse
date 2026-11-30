@@ -4,14 +4,12 @@ import path from 'node:path';
 import type { Hono } from 'hono';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/api/app.js';
-import { loadEnvConfig } from '../src/config.js';
-import { openDb, type Db } from '../src/db/connection.js';
-import { migrate } from '../src/db/migrate.js';
+import type { Db } from '../src/db/connection.js';
 import { Storage } from '../src/files/storage.js';
 import { importFile } from '../src/importer/importFile.js';
 import { Repository } from '../src/importer/repository.js';
 import type { AppContext } from '../src/context.js';
-import { fixturePath, readFixture } from './helpers.js';
+import { createTestDb, fixturePath, readFixture, stopPostgres } from './helpers.js';
 
 let tmp: string;
 let db: Db;
@@ -28,28 +26,39 @@ const postJson = (url: string, body: unknown, method = 'POST') =>
     body: JSON.stringify(body),
   });
 
-beforeAll(() => {
+const testConfig = (dataDir: string) => ({
+  port: 3000,
+  databaseUrl: 'postgres://test:test@localhost:5432/test',
+  dataDir,
+  watchCardsDir: path.join(dataDir, '..', 'watch', 'cards'),
+  watchLorebooksDir: path.join(dataDir, '..', 'watch', 'lorebooks'),
+  scanCronCards: '*/5 * * * *',
+  scanCronLorebooks: '*/5 * * * *',
+  renderHtml: false,
+});
+
+beforeAll(async () => {
   tmp = mkdtempSync(path.join(tmpdir(), 'chartreuse-personas-'));
   storage = new Storage(path.join(tmp, 'data'));
-  db = openDb(storage.dbPath);
-  migrate(db);
+  db = await createTestDb();
   const repo = new Repository(db);
   const ctx: AppContext = {
     db,
     storage,
     repo,
-    config: { ...loadEnvConfig({}), dataDir: storage.dataDir },
+    config: testConfig(storage.dataDir),
   };
   app = buildApp(ctx);
 
-  const imported = importFile({ repo, storage }, fixturePath('v2_card.png'), 'card');
+  const imported = await importFile({ repo, storage }, fixturePath('v2_card.png'), 'card');
   expect(imported.outcome).toBe('imported');
   characterId = imported.entityId!;
 });
 
-afterAll(() => {
-  db.close();
+afterAll(async () => {
+  await db.close();
   rmSync(tmp, { recursive: true, force: true });
+  await stopPostgres();
 });
 
 describe('persona groups', () => {
@@ -243,7 +252,7 @@ describe('personas CRUD', () => {
     });
     expect(badPut.status).toBe(400);
 
-    const png = readFixture('v2_card.png');
+    const png = await readFixture('v2_card.png');
     const goodPut = await app.request(`/api/personas/${personaId}/avatar`, {
       method: 'PUT',
       body: new Uint8Array(png),
@@ -266,9 +275,6 @@ describe('personas CRUD', () => {
   });
 
   it('deleting a character cascades the link from the persona side', async () => {
-    // second character to delete safely
-    const { Repository } = await import('../src/importer/repository.js');
-    void Repository; // (no-op: cascade exercised via API below)
     const before = await json(await app.request(`/api/personas/${personaId}`));
     expect(before.characters).toHaveLength(1);
     await app.request(`/api/characters/${characterId}`, { method: 'DELETE' });

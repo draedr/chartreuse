@@ -6,7 +6,6 @@
 import path from 'node:path';
 import { loadEnvConfig } from '../config.js';
 import { openDb } from '../db/connection.js';
-import { migrate } from '../db/migrate.js';
 import { Storage } from '../files/storage.js';
 import { importFile, type ImportKind } from '../importer/importFile.js';
 import { Repository } from '../importer/repository.js';
@@ -20,14 +19,14 @@ const kind: ImportKind = kindArg === 'lorebook' ? 'lorebook' : 'card';
 
 const config = loadEnvConfig();
 const storage = new Storage(config.dataDir);
-const db = openDb(storage.dbPath);
-migrate(db);
+const db = openDb({ url: config.databaseUrl });
+await db.migrate();
 
-const result = importFile(
+const result = await importFile(
   { repo: new Repository(db), storage },
   path.resolve(fileArg),
   kind,
 );
 console.log(JSON.stringify(result, null, 2));
-db.close();
+await db.close();
 process.exit(result.outcome === 'error' ? 1 : 0);

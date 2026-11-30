@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readFile, stat, writeFile, mkdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { Storage } from '../files/storage.js';
 import { sha256, hashPayload } from './hash.js';
@@ -49,18 +50,18 @@ export interface ImportOptions {
   allowDuplicateSource?: boolean;
 }
 
-export function importFile(
+export async function importFile(
   deps: ImportDeps,
   absPath: string,
   kind: ImportKind,
   opts: ImportOptions = {},
-): ImportResult {
+): Promise<ImportResult> {
   const { repo, storage } = deps;
   const filename = path.basename(absPath);
 
   let bytes: Buffer;
   try {
-    bytes = readFileSync(absPath);
+    bytes = await readFile(absPath);
   } catch (err) {
     return { outcome: 'error', error: `cannot read file: ${message(err)}` };
   }
@@ -69,7 +70,7 @@ export function importFile(
   // Unchanged bytes never re-process (also for quarantined files — retrying the
   // identical bytes is pointless and would loop on every watcher resume; the
   // quarantine-retry endpoint passes force instead).
-  const prior = repo.getImportFile(absPath);
+  const prior = await repo.getImportFile(absPath);
   if (prior && prior.file_hash === fileHash && !opts.force) {
     return { outcome: 'skipped' };
   }
@@ -92,7 +93,7 @@ export function importFile(
   } catch (err) {
     if (opts.youngFileGraceMs) {
       try {
-        const ageMs = Date.now() - statSync(absPath).mtimeMs;
+        const ageMs = Date.now() - (await stat(absPath)).mtimeMs;
         if (ageMs < opts.youngFileGraceMs) return { outcome: 'retry' };
       } catch {
         // stat failed (file vanished mid-import) — fall through to quarantine
@@ -109,22 +110,23 @@ export function importFile(
   if (
     parsed.kind === 'card' &&
     opts.allowDuplicateSource &&
-    repo.findCharacterIdByHash(sourceHash) !== undefined
+    (await repo.findCharacterIdByHash(sourceHash)) !== undefined
   ) {
     sourceHash = sha256(`${fileHash}:${sourceHash}`);
   }
 
   // ---- transactional upsert; failures here are logged as errors ----
   try {
-    return repo.transaction(() => {
+    return await repo.transaction(async (tx) => {
+      const repo = deps.repo;
       if (parsed.kind === 'card') {
-        return upsertCharacter(deps, absPath, filename, bytes, fileHash, sourceHash, parsed.norm, parsed.ext, prior, opts);
+        return upsertCharacter(deps, tx, absPath, filename, bytes, fileHash, sourceHash, parsed.norm, parsed.ext, prior, opts);
       }
-      return upsertLorebook(deps, absPath, filename, bytes, fileHash, sourceHash, parsed.norm, prior);
+      return upsertLorebook(deps, tx, absPath, filename, bytes, fileHash, sourceHash, parsed.norm, prior);
     });
   } catch (err) {
     const error = message(err);
-    repo.appendLog({ path: absPath, kind, action: 'error', detail: error, entityType: null, entityId: null });
+    await repo.appendLog({ path: absPath, kind, action: 'error', detail: error, entityType: null, entityId: null });
     return { outcome: 'error', error };
   }
 }
@@ -139,12 +141,13 @@ export function importFile(
  * the file lands in the folder the watcher will see it already imported (its
  * import_files row matches) and leave it alone.
  */
-export function importUploadedCard(
+export async function importUploadedCard(
   deps: ImportDeps,
   cardsDir: string,
   filename: string,
   bytes: Buffer,
-): ImportResult {
+): Promise<ImportResult> {
+  const { repo, storage } = deps;
   const lower = filename.toLowerCase();
   const ext = lower.endsWith('.png') ? 'png' : lower.endsWith('.json') ? 'json' : null;
   if (!ext) {
@@ -159,25 +162,26 @@ export function importUploadedCard(
     return { outcome: 'error', error: `not a valid character card: ${message(err)}` };
   }
 
+
   const fileHash = sha256(bytes);
-  const dupId = deps.repo.findCharacterIdByOriginalHash(fileHash);
+  const dupId = await repo.findCharacterIdByOriginalHash(fileHash);
   if (dupId !== undefined) {
     return { outcome: 'duplicate', entityType: 'character', entityId: dupId };
   }
 
-  mkdirSync(cardsDir, { recursive: true });
-  const dest = uniqueDestPath(cardsDir, filename);
+  await mkdir(cardsDir, { recursive: true });
+  const dest = await uniqueDestPath(cardsDir, filename);
   try {
-    writeFileSync(dest, bytes);
+    await writeFile(dest, bytes);
   } catch (err) {
     return { outcome: 'error', error: `cannot save file: ${message(err)}` };
   }
-  return importFile(deps, dest, 'card', { allowDuplicateSource: true });
+  return importFile({ repo, storage }, dest, 'card', { allowDuplicateSource: true });
 }
 
 /** A non-colliding path in `dir` for `filename`, sanitized and de-duped with
  *  a " (n)" suffix so distinct uploads never overwrite each other. */
-function uniqueDestPath(dir: string, filename: string): string {
+async function uniqueDestPath(dir: string, filename: string): Promise<string> {
   const safe =
     path.basename(filename).replace(/[/\\<>:"|?*]/g, '_').trim() || 'card.png';
   let candidate = path.join(dir, safe);
@@ -192,8 +196,9 @@ function uniqueDestPath(dir: string, filename: string): string {
   return candidate;
 }
 
-function upsertCharacter(
+async function upsertCharacter(
   { repo, storage }: ImportDeps,
+  tx: Parameters<Parameters<Repository['transaction']>[0]>[0],
   absPath: string,
   filename: string,
   bytes: Buffer,
@@ -201,9 +206,9 @@ function upsertCharacter(
   sourceHash: string,
   norm: NormalizedCharacter,
   ext: 'png' | 'json',
-  prior: ReturnType<Repository['getImportFile']>,
+  prior: Awaited<ReturnType<Repository['getImportFile']>>,
   opts: ImportOptions,
-): ImportResult {
+): Promise<ImportResult> {
   const meta = {
     sourceHash,
     originalHash: fileHash,
@@ -213,7 +218,7 @@ function upsertCharacter(
   };
   const existingId = opts.allowDuplicateSource
     ? undefined
-    : repo.findCharacterIdByHash(sourceHash);
+    : await repo.findCharacterIdByHash(sourceHash);
 
   let outcome: 'imported' | 'updated' | 'duplicate';
   let id: number;
@@ -229,36 +234,37 @@ function upsertCharacter(
     // Same watched file, new payload: the file was edited in place.
     outcome = 'updated';
     id = prior.entity_id;
-    repo.updateCharacter(id, norm, meta);
+    await repo.updateCharacter(id, norm, meta);
   } else {
     outcome = 'imported';
-    id = repo.insertCharacter(norm, meta);
+    id = await repo.insertCharacter(norm, meta);
   }
 
-  storage.storeOriginal(fileHash, ext, bytes);
-  if (ext === 'png' && outcome !== 'duplicate') storage.storeAvatar(id, bytes);
+  await storage.storeOriginal(fileHash, ext, bytes);
+  if (ext === 'png' && outcome !== 'duplicate') await storage.storeAvatar(id, bytes);
 
-  repo.upsertImportFile({
+  await repo.upsertImportFile({
     path: absPath, kind: 'card', fileHash, sourceHash,
     entityType: 'character', entityId: id, status: outcome, error: null,
   });
-  repo.appendLog({
+  await repo.appendLog({
     path: absPath, kind: 'card', action: outcome,
     detail: norm.name, entityType: 'character', entityId: id,
   });
   return { outcome, entityType: 'character', entityId: id };
 }
 
-function upsertLorebook(
+async function upsertLorebook(
   { repo, storage }: ImportDeps,
+  tx: Parameters<Parameters<Repository['transaction']>[0]>[0],
   absPath: string,
   filename: string,
   bytes: Buffer,
   fileHash: string,
   sourceHash: string,
   norm: NormalizedLorebook,
-  prior: ReturnType<Repository['getImportFile']>,
-): ImportResult {
+  prior: Awaited<ReturnType<Repository['getImportFile']>>,
+): Promise<ImportResult> {
   const meta = {
     sourceHash,
     origin: 'standalone' as const,
@@ -266,7 +272,7 @@ function upsertLorebook(
     originalHash: fileHash,
     originalFilename: filename,
   };
-  const existingId = repo.findLorebookIdByHash(sourceHash);
+  const existingId = await repo.findLorebookIdByHash(sourceHash);
 
   let outcome: 'imported' | 'updated' | 'duplicate';
   let id: number;
@@ -281,43 +287,43 @@ function upsertLorebook(
   ) {
     outcome = 'updated';
     id = prior.entity_id;
-    repo.updateLorebook(id, norm, meta);
+    await repo.updateLorebook(id, norm, meta);
   } else {
     outcome = 'imported';
-    id = repo.insertLorebook(norm, meta);
+    id = await repo.insertLorebook(norm, meta);
   }
 
-  storage.storeOriginal(fileHash, 'json', bytes);
+  await storage.storeOriginal(fileHash, 'json', bytes);
 
-  repo.upsertImportFile({
+  await repo.upsertImportFile({
     path: absPath, kind: 'lorebook', fileHash, sourceHash,
     entityType: 'lorebook', entityId: id, status: outcome, error: null,
   });
-  repo.appendLog({
+  await repo.appendLog({
     path: absPath, kind: 'lorebook', action: outcome,
     detail: norm.name, entityType: 'lorebook', entityId: id,
   });
   return { outcome, entityType: 'lorebook', entityId: id };
 }
 
-function quarantine(
+async function quarantine(
   { repo, storage }: ImportDeps,
   absPath: string,
   kind: ImportKind,
   fileHash: string,
   error: string,
-): ImportResult {
+): Promise<ImportResult> {
   const detail = error.slice(0, 500);
   try {
-    storage.quarantine(absPath);
+    await storage.quarantine(absPath);
   } catch {
     // file vanished or copy failed; still record the failure
   }
-  repo.upsertImportFile({
+  await repo.upsertImportFile({
     path: absPath, kind, fileHash, sourceHash: null,
     entityType: null, entityId: null, status: 'quarantined', error: detail,
   });
-  repo.appendLog({
+  await repo.appendLog({
     path: absPath, kind, action: 'quarantined',
     detail, entityType: null, entityId: null,
   });
@@ -326,9 +332,13 @@ function quarantine(
 
 /** Marks a watch-folder file as gone. The entity is kept: the folder is an
  *  inbox, the library is the source of truth. */
-export function markFileRemoved(repo: Repository, absPath: string, kind: ImportKind): void {
-  if (repo.markFileDeleted(absPath)) {
-    repo.appendLog({
+export async function markFileRemoved(
+  repo: Repository,
+  absPath: string,
+  kind: ImportKind,
+): Promise<void> {
+  if (await repo.markFileDeleted(absPath)) {
+    await repo.appendLog({
       path: absPath, kind, action: 'removed',
       detail: null, entityType: null, entityId: null,
     });

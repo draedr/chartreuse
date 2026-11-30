@@ -1,6 +1,8 @@
 import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type {
   ImportLogRow,
   ImportUploadResult,
@@ -29,46 +31,50 @@ export function importsRoutes(ctx: AppContext): Hono {
   const { db } = ctx;
   const app = new Hono();
 
-  app.get('/', (c) => {
+  app.get('/', async (c) => {
     const parsed = listSchema.safeParse(c.req.query());
     if (!parsed.success) {
       return c.json({ error: 'invalid query', issues: parsed.error.issues }, 400);
     }
     const p = parsed.data;
-    const filters: string[] = [];
-    const args: unknown[] = [];
-    if (p.status) {
-      filters.push('action = ?');
-      args.push(p.status);
-    }
-    if (p.kind) {
-      filters.push('kind = ?');
-      args.push(p.kind);
-    }
-    const where = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
+    const filters = [sql`true`];
+    if (p.status) filters.push(eq(db.schema.importLog.action, p.status));
+    if (p.kind) filters.push(eq(db.schema.importLog.kind, p.kind));
+    const where = and(...filters);
 
-    const total = (
-      db.prepare(`SELECT COUNT(*) AS n FROM import_log ${where}`).get(...args) as { n: number }
-    ).n;
-    const rows = db
-      .prepare(
-        `SELECT id, at, path, kind, action, detail, entity_type, entity_id
-         FROM import_log ${where} ORDER BY id DESC LIMIT ? OFFSET ?`,
-      )
-      .all(...args, p.limit, (p.page - 1) * p.limit) as Record<string, unknown>[];
+    const totalRow = await db.db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(db.schema.importLog)
+      .where(where);
+    const rows = await db.db
+      .select({
+        id: db.schema.importLog.id,
+        at: db.schema.importLog.at,
+        path: db.schema.importLog.path,
+        kind: db.schema.importLog.kind,
+        action: db.schema.importLog.action,
+        detail: db.schema.importLog.detail,
+        entity_type: db.schema.importLog.entityType,
+        entity_id: db.schema.importLog.entityId,
+      })
+      .from(db.schema.importLog)
+      .where(where)
+      .orderBy(desc(db.schema.importLog.id))
+      .limit(p.limit)
+      .offset((p.page - 1) * p.limit);
 
     const body: Paginated<ImportLogRow> = {
       items: rows.map((r) => ({
-        id: r.id as number,
-        at: r.at as string,
-        path: r.path as string,
+        id: r.id,
+        at: r.at as unknown as string,
+        path: r.path,
         kind: r.kind as 'card' | 'lorebook',
         action: r.action as ImportLogRow['action'],
-        detail: r.detail as string | null,
+        detail: r.detail,
         entityType: r.entity_type as 'character' | 'lorebook' | null,
-        entityId: r.entity_id as number | null,
+        entityId: r.entity_id,
       })),
-      total,
+      total: totalRow[0]?.n ?? 0,
       page: p.page,
       limit: p.limit,
     };
@@ -133,34 +139,45 @@ export function importsRoutes(ctx: AppContext): Hono {
     return c.json({ ok: true }, 202);
   });
 
-  app.get('/quarantine', (c) => {
+  app.get('/quarantine', async (c) => {
     const parsed = quarantineSchema.safeParse(c.req.query());
     if (!parsed.success) {
       return c.json({ error: 'invalid query', issues: parsed.error.issues }, 400);
     }
     const kind = parsed.data.kind;
-    const rows = db
-      .prepare(
-        `SELECT id, path, kind, error, last_processed_at
-         FROM import_files WHERE status = 'quarantined' ${kind ? 'AND kind = ?' : ''}
-         ORDER BY last_processed_at DESC`,
+    const rows = await db.db
+      .select({
+        id: db.schema.importFiles.id,
+        path: db.schema.importFiles.path,
+        kind: db.schema.importFiles.kind,
+        error: db.schema.importFiles.error,
+        last_processed_at: db.schema.importFiles.lastProcessedAt,
+      })
+      .from(db.schema.importFiles)
+      .where(
+        and(
+          eq(db.schema.importFiles.status, 'quarantined'),
+          ...(kind ? [eq(db.schema.importFiles.kind, kind)] : []),
+        ),
       )
-      .all(...(kind ? [kind] : [])) as Record<string, unknown>[];
+      .orderBy(desc(db.schema.importFiles.lastProcessedAt));
     const body: QuarantineRow[] = rows.map((r) => ({
-      id: r.id as number,
-      path: r.path as string,
+      id: r.id,
+      path: r.path,
       kind: r.kind as 'card' | 'lorebook',
-      error: r.error as string | null,
-      lastProcessedAt: r.last_processed_at as string,
+      error: r.error,
+      lastProcessedAt: r.last_processed_at as unknown as string,
     }));
     return c.json(body);
   });
 
-  app.post('/quarantine/:id/retry', (c) => {
+  app.post('/quarantine/:id/retry', async (c) => {
     const id = Number(c.req.param('id'));
-    const row = db
-      .prepare("SELECT path, kind FROM import_files WHERE id = ? AND status = 'quarantined'")
-      .get(id) as { path: string; kind: 'card' | 'lorebook' } | undefined;
+    const rows = await db.db
+      .select({ path: db.schema.importFiles.path, kind: db.schema.importFiles.kind })
+      .from(db.schema.importFiles)
+      .where(and(eq(db.schema.importFiles.id, id), eq(db.schema.importFiles.status, 'quarantined')));
+    const row = rows[0] as { path: string; kind: 'card' | 'lorebook' } | undefined;
     if (!row) return c.json({ error: 'not found' }, 404);
     if (!existsSync(row.path)) {
       return c.json({ error: 'source file no longer exists' }, 410);

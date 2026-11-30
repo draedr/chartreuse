@@ -1,8 +1,15 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { and, asc, desc, eq, gte, lte, sql } from 'drizzle-orm';
 import type { Paginated, CharacterSummary } from '@chartreuse/shared';
 import type { AppContext } from '../context.js';
-import { characterMatchQuery, characterRankExpr } from '../search/ftsQuery.js';
+import {
+  buildTsQuery,
+  scopeFields,
+  CHARACTER_FTS_COLUMNS,
+  CHARACTER_RANK_WEIGHTS,
+  FTS_CONFIG,
+} from '../search/ftsQuery.js';
 import { toCharacterDetail, toCharacterSummary } from './serialize.js';
 
 const listQuerySchema = z.object({
@@ -31,105 +38,150 @@ const csv = (s: string | undefined): string[] =>
 export function charactersRoutes(ctx: AppContext): Hono {
   const { db } = ctx;
   const app = new Hono();
+  const ch = db.schema.characters;
 
-  app.get('/', (c) => {
+  app.get('/', async (c) => {
     const parsed = listQuerySchema.safeParse(c.req.query());
     if (!parsed.success) {
       return c.json({ error: 'invalid query', issues: parsed.error.issues }, 400);
     }
     const p = parsed.data;
     const tags = csv(p.tags);
-    const match = p.q ? characterMatchQuery(p.q, csv(p.fields)) : null;
+    const match = p.q ? buildTsQuery(p.q) : null;
+    // Field scoping: restrict the tsquery to the selected tsvector columns.
+    const scoped = p.q ? scopeFields(csv(p.fields), CHARACTER_FTS_COLUMNS) : null;
 
-    const filters: string[] = [];
-    const args: unknown[] = [];
+    const filters = [sql`true`];
     if (match) {
-      filters.push('characters_fts MATCH ?');
-      args.push(match);
+      if (scoped) {
+        filters.push(
+          sql`(${sql.raw(
+            scoped.map((col) => characterColumnExpr(col)).join(' || '),
+          )}) @@ to_tsquery(${FTS_CONFIG}, ${match})`,
+        );
+      } else {
+        filters.push(sql`${ch.searchTsv} @@ to_tsquery(${FTS_CONFIG}, ${match})`);
+      }
     }
     if (tags.length > 0) {
+      const names = sql.join(tags.map((t) => sql`lower(${t})`), sql`, `);
       if (p.tags_mode === 'any') {
         filters.push(
-          `c.id IN (SELECT ct.character_id FROM character_tags ct
-                    JOIN tags t ON t.id = ct.tag_id
-                    WHERE t.name IN (${tags.map(() => '?').join(', ')}))`,
+          sql`${ch.id} in (
+            select ct.character_id from character_tags ct
+            join tags t on t.id = ct.tag_id
+            where lower(t.name) in (${names}))`,
         );
-        args.push(...tags);
       } else {
         filters.push(
-          `c.id IN (SELECT ct.character_id FROM character_tags ct
-                    JOIN tags t ON t.id = ct.tag_id
-                    WHERE t.name IN (${tags.map(() => '?').join(', ')})
-                    GROUP BY ct.character_id
-                    HAVING COUNT(DISTINCT t.id) = ?)`,
+          sql`${ch.id} in (
+            select ct.character_id from character_tags ct
+            join tags t on t.id = ct.tag_id
+            where lower(t.name) in (${names})
+            group by ct.character_id
+            having count(distinct t.id) = ${tags.length})`,
         );
-        args.push(...tags, tags.length);
       }
     }
     const excludeTags = csv(p.exclude_tags);
     if (excludeTags.length > 0) {
+      const names = sql.join(excludeTags.map((t) => sql`lower(${t})`), sql`, `);
       filters.push(
-        `c.id NOT IN (SELECT ct.character_id FROM character_tags ct
-                      JOIN tags t ON t.id = ct.tag_id
-                      WHERE t.name IN (${excludeTags.map(() => '?').join(', ')}))`,
+        sql`${ch.id} not in (
+          select ct.character_id from character_tags ct
+          join tags t on t.id = ct.tag_id
+          where lower(t.name) in (${names}))`,
       );
-      args.push(...excludeTags);
     }
-    if (p.min_length !== undefined) {
-      filters.push('c.text_length >= ?');
-      args.push(p.min_length);
-    }
-    if (p.max_length !== undefined) {
-      filters.push('c.text_length <= ?');
-      args.push(p.max_length);
-    }
-    if (p.creator) {
-      filters.push('c.creator = ? COLLATE NOCASE');
-      args.push(p.creator);
-    }
-    if (p.spec) {
-      filters.push('c.spec = ?');
-      args.push(p.spec);
-    }
+    if (p.min_length !== undefined) filters.push(gte(ch.textLength, p.min_length));
+    if (p.max_length !== undefined) filters.push(lte(ch.textLength, p.max_length));
+    if (p.creator) filters.push(sql`lower(${ch.creator}) = lower(${p.creator})`);
+    if (p.spec) filters.push(eq(ch.spec, p.spec));
     if (p.has_lorebook) {
       filters.push(
-        `${p.has_lorebook === 'true' ? '' : 'NOT '}EXISTS (SELECT 1 FROM lorebooks lb WHERE lb.character_id = c.id)`,
+        p.has_lorebook === 'true'
+          ? sql`exists (select 1 from lorebooks lb where lb.character_id = ${ch.id})`
+          : sql`not exists (select 1 from lorebooks lb where lb.character_id = ${ch.id})`,
       );
     }
 
-    const from = match
-      ? 'FROM characters_fts JOIN characters c ON c.id = characters_fts.rowid'
-      : 'FROM characters c';
-    const where = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
+    const where = and(...filters);
 
     const sortKey = p.sort ?? (match ? 'relevance' : 'updated_at');
-    const order = p.order ?? (sortKey === 'name' ? 'asc' : sortKey === 'relevance' ? 'asc' : 'desc');
-    const orderBy =
-      sortKey === 'relevance' && match
-        ? `${characterRankExpr()} ${order}`
+    // ts_rank_cd is higher-is-better (unlike FTS5's bm25), so relevance
+    // defaults to desc; name keeps asc.
+    const order =
+      p.order ?? (sortKey === 'name' ? 'asc' : sortKey === 'relevance' ? 'desc' : 'desc');
+
+    const headline =
+      match !== null
+        ? sql<string>`ts_headline(
+            ${FTS_CONFIG},
+            coalesce(${ch.description}, '') || ' ' || coalesce(${ch.personality}, '')
+              || ' ' || coalesce(${ch.scenario}, '') || ' ' || coalesce(${ch.firstMes}, '')
+              || ' ' || coalesce(${ch.mesExample}, '') || ' ' || coalesce(${ch.creatorNotes}, '')
+              || ' ' || coalesce(${ch.systemPrompt}, '')
+              || ' ' || coalesce(${ch.postHistoryInstructions}, '')
+              || ' ' || coalesce(${ch.name}, '') || ' ' || coalesce(${ch.creator}, '')
+              || ' ' || coalesce((select string_agg(g.content, ' ') from alternate_greetings g
+                                  where g.character_id = ${ch.id}), ''),
+            to_tsquery(${FTS_CONFIG}, ${match}),
+            'StartSel=\\x01,StopSel=\\x02,MaxWords=18,MinWords=8,ShortWord=2,MaxFragments=2,FragmentDelimiter=…'
+          )`
+        : sql<string>`''`;
+
+    const rank =
+      match !== null
+        ? sql`ts_rank_cd(${sql.raw(`ARRAY[${CHARACTER_RANK_WEIGHTS.join(',')}]::float4[]`)},
+             coalesce(${ch.searchTsv}, to_tsvector('unaccent_simple', '')),
+             to_tsquery(${FTS_CONFIG}, ${match}), 32)`
+        : null;
+
+    const orderBy: ReturnType<typeof asc>[] =
+      sortKey === 'relevance' && rank
+        ? [order === 'asc' ? asc(rank) : desc(rank)]
         : sortKey === 'created_at' || sortKey === 'updated_at' || sortKey === 'text_length'
-          ? `c.${sortKey} ${order}, c.id ${order}`
-          : `c.name COLLATE NOCASE ${order}, c.id asc`;
+          ? [
+              order === 'asc'
+                ? asc(ch[sortKey === 'created_at' ? 'createdAt' : sortKey === 'updated_at' ? 'updatedAt' : 'textLength'])
+                : desc(ch[sortKey === 'created_at' ? 'createdAt' : sortKey === 'updated_at' ? 'updatedAt' : 'textLength']),
+              asc(ch.id),
+            ]
+          : [
+              order === 'asc'
+                ? asc(sql`lower(${ch.name})`)
+                : desc(sql`lower(${ch.name})`),
+              asc(ch.id),
+            ];
 
-    const select = match
-      ? `SELECT c.id, c.name, c.creator, c.spec, c.has_avatar, c.created_at, c.updated_at,
-           c.text_length,
-           EXISTS (SELECT 1 FROM lorebooks lb WHERE lb.character_id = c.id) AS has_lorebook,
-           snippet(characters_fts, -1, char(1), char(2), '…', 18) AS snip`
-      : `SELECT c.id, c.name, c.creator, c.spec, c.has_avatar, c.created_at, c.updated_at,
-           c.text_length,
-           EXISTS (SELECT 1 FROM lorebooks lb WHERE lb.character_id = c.id) AS has_lorebook`;
+    const totalRow = await db.db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(ch)
+      .where(where);
+    const total = totalRow[0]?.n ?? 0;
 
-    const total = (
-      db.prepare(`SELECT COUNT(*) AS n ${from} ${where}`).get(...args) as { n: number }
-    ).n;
-    const rows = db
-      .prepare(`${select} ${from} ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`)
-      .all(...args, p.limit, (p.page - 1) * p.limit) as Record<string, unknown>[];
+    const rows = await db.db
+      .select({
+        id: ch.id,
+        name: ch.name,
+        creator: ch.creator,
+        spec: ch.spec,
+        has_avatar: ch.hasAvatar,
+        created_at: ch.createdAt,
+        updated_at: ch.updatedAt,
+        text_length: ch.textLength,
+        has_lorebook: sql<boolean>`exists (select 1 from lorebooks lb where lb.character_id = ${ch.id})`,
+        snip: headline,
+      })
+      .from(ch)
+      .where(where)
+      .orderBy(...orderBy)
+      .limit(p.limit)
+      .offset((p.page - 1) * p.limit);
 
-    const tagsByCharacter = fetchTags(ctx, rows.map((r) => r.id as number));
+    const tagsByCharacter = await fetchTags(ctx, rows.map((r) => r.id));
     const body: Paginated<CharacterSummary> = {
-      items: rows.map((r) => toCharacterSummary(r, tagsByCharacter.get(r.id as number) ?? [])),
+      items: rows.map((r) => toCharacterSummary(r, tagsByCharacter.get(r.id) ?? [])),
       total,
       page: p.page,
       limit: p.limit,
@@ -137,84 +189,133 @@ export function charactersRoutes(ctx: AppContext): Hono {
     return c.json(body);
   });
 
-  app.get('/:id', (c) => {
+  app.get('/:id', async (c) => {
     const id = Number(c.req.param('id'));
-    const row = db.prepare('SELECT * FROM characters WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+    const rows = await db.db.select().from(ch).where(eq(ch.id, id));
+    const row = rows[0];
     if (!row) return c.json({ error: 'not found' }, 404);
 
     const tags = (
-      db
-        .prepare(
-          `SELECT t.name FROM character_tags ct JOIN tags t ON t.id = ct.tag_id
-           WHERE ct.character_id = ? ORDER BY t.name COLLATE NOCASE`,
-        )
-        .all(id) as { name: string }[]
+      await db.db
+        .select({ name: db.schema.tags.name })
+        .from(db.schema.characterTags)
+        .innerJoin(db.schema.tags, eq(db.schema.tags.id, db.schema.characterTags.tagId))
+        .where(eq(db.schema.characterTags.characterId, id))
+        .orderBy(sql`lower(${db.schema.tags.name})`)
     ).map((t) => t.name);
+
     const greetings = (
-      db
-        .prepare(
-          'SELECT content FROM alternate_greetings WHERE character_id = ? ORDER BY position',
-        )
-        .all(id) as { content: string }[]
+      await db.db
+        .select({ content: db.schema.alternateGreetings.content })
+        .from(db.schema.alternateGreetings)
+        .where(eq(db.schema.alternateGreetings.characterId, id))
+        .orderBy(asc(db.schema.alternateGreetings.position))
     ).map((g) => g.content);
-    const lorebooks = db
-      .prepare(
-        `SELECT lb.id, lb.name, lb.origin,
-           (SELECT COUNT(*) FROM lorebook_entries le WHERE le.lorebook_id = lb.id) AS entry_count
-         FROM lorebooks lb WHERE lb.character_id = ? ORDER BY lb.id`,
-      )
-      .all(id) as { id: number; name: string; origin: 'embedded' | 'standalone'; entry_count: number }[];
-    const personas = db
-      .prepare(
-        `SELECT p.id, p.name, p.has_avatar, g.name AS group_name, g.color AS group_color
-         FROM persona_characters pc
-         JOIN personas p ON p.id = pc.persona_id
-         LEFT JOIN persona_groups g ON g.id = p.group_id
-         WHERE pc.character_id = ? ORDER BY p.name COLLATE NOCASE`,
-      )
-      .all(id) as Record<string, unknown>[];
+
+    const lorebookRows = await db.db
+      .select({
+        id: db.schema.lorebooks.id,
+        name: db.schema.lorebooks.name,
+        origin: db.schema.lorebooks.origin,
+        entry_count: sql<number>`(select count(*)::int from lorebook_entries le where le.lorebook_id = ${db.schema.lorebooks.id})`,
+      })
+      .from(db.schema.lorebooks)
+      .where(eq(db.schema.lorebooks.characterId, id))
+      .orderBy(asc(db.schema.lorebooks.id));
+    const lorebooks = lorebookRows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      origin: r.origin as 'embedded' | 'standalone',
+      entry_count: r.entry_count,
+    }));
+
+    const personaRows = await db.db
+      .select({
+        id: db.schema.personas.id,
+        name: db.schema.personas.name,
+        has_avatar: db.schema.personas.hasAvatar,
+        group_name: db.schema.personaGroups.name,
+        group_color: db.schema.personaGroups.color,
+      })
+      .from(db.schema.personaCharacters)
+      .innerJoin(db.schema.personas, eq(db.schema.personas.id, db.schema.personaCharacters.personaId))
+      .leftJoin(db.schema.personaGroups, eq(db.schema.personaGroups.id, db.schema.personas.groupId))
+      .where(eq(db.schema.personaCharacters.characterId, id))
+      .orderBy(sql`lower(${db.schema.personas.name})`);
+    const personas = personaRows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      has_avatar: r.has_avatar ? 1 : 0,
+      group_name: r.group_name,
+      group_color: r.group_color,
+    }));
 
     return c.json(toCharacterDetail(row, tags, greetings, lorebooks, personas));
   });
 
   /** The card's original payload, for in-app inspection (export downloads the file). */
-  app.get('/:id/raw', (c) => {
-    const row = db
-      .prepare('SELECT raw_json FROM characters WHERE id = ?')
-      .get(Number(c.req.param('id'))) as { raw_json: string } | undefined;
-    if (!row) return c.json({ error: 'not found' }, 404);
-    return c.body(row.raw_json, 200, { 'Content-Type': 'application/json' });
+  app.get('/:id/raw', async (c) => {
+    const rows = await db.db
+      .select({ raw_json: ch.rawJson })
+      .from(ch)
+      .where(eq(ch.id, Number(c.req.param('id'))));
+    if (!rows[0]) return c.json({ error: 'not found' }, 404);
+    return c.body(rows[0].raw_json, 200, { 'Content-Type': 'application/json' });
   });
 
-  app.delete('/:id', (c) => {
+  app.delete('/:id', async (c) => {
     const id = Number(c.req.param('id'));
     // Capture chat ids before the row cascade so we can drop their files too.
     const chatIds = (
-      db.prepare('SELECT id FROM chats WHERE character_id = ?').all(id) as { id: number }[]
+      await db.db
+        .select({ id: db.schema.chats.id })
+        .from(db.schema.chats)
+        .where(eq(db.schema.chats.characterId, id))
     ).map((r) => r.id);
-    const deleted = ctx.repo.transaction(() => ctx.repo.deleteCharacter(id));
+    const deleted = await ctx.repo.transaction(() => ctx.repo.deleteCharacter(id));
     if (!deleted) return c.json({ error: 'not found' }, 404);
-    ctx.storage.removeAvatar(id);
-    for (const chatId of chatIds) ctx.storage.removeChat(chatId);
+    await ctx.storage.removeAvatar(id);
+    for (const chatId of chatIds) await ctx.storage.removeChat(chatId);
     return c.json({ ok: true });
   });
 
   return app;
 }
 
-function fetchTags(ctx: AppContext, ids: number[]): Map<number, string[]> {
+/** tsvector column expression for a scoped character field (raw SQL: the
+ *  table alias is the unquoted `characters` table). */
+function characterColumnExpr(col: string): string {
+  switch (col) {
+    case 'name':
+      return `setweight(to_tsvector('unaccent_simple', coalesce(characters.name, '')), 'A')`;
+    case 'creator':
+      return `setweight(to_tsvector('unaccent_simple', coalesce(characters.creator, '')), 'B')`;
+    case 'tags':
+      return `setweight(to_tsvector('unaccent_simple', coalesce((select string_agg(t.name, ' ')
+            from character_tags ct join tags t on t.id = ct.tag_id
+            where ct.character_id = characters.id), '')), 'A')`;
+    case 'alternate_greetings':
+      return `setweight(to_tsvector('unaccent_simple', coalesce((select string_agg(g.content, E'\\n')
+            from alternate_greetings g where g.character_id = characters.id), '')), 'D')`;
+    default:
+      return `to_tsvector('unaccent_simple', coalesce(characters.${col}, ''))`;
+  }
+}
+
+export async function fetchTags(ctx: AppContext, ids: number[]): Promise<Map<number, string[]>> {
   const map = new Map<number, string[]>();
   if (ids.length === 0) return map;
-  const rows = ctx.db
-    .prepare(
-      `SELECT ct.character_id, t.name FROM character_tags ct
-       JOIN tags t ON t.id = ct.tag_id
-       WHERE ct.character_id IN (${ids.map(() => '?').join(', ')})
-       ORDER BY t.name COLLATE NOCASE`,
+  const rows = await ctx.db.db
+    .select({ character_id: ctx.db.schema.characterTags.characterId, name: ctx.db.schema.tags.name })
+    .from(ctx.db.schema.characterTags)
+    .innerJoin(ctx.db.schema.tags, eq(ctx.db.schema.tags.id, ctx.db.schema.characterTags.tagId))
+    .where(
+      sql`${ctx.db.schema.characterTags.characterId} in (${sql.join(
+        ids.map((i) => sql`${i}`),
+        sql`, `,
+      )})`,
     )
-    .all(...ids) as { character_id: number; name: string }[];
+    .orderBy(sql`lower(${ctx.db.schema.tags.name})`);
   for (const r of rows) {
     const list = map.get(r.character_id);
     if (list) list.push(r.name);

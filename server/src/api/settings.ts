@@ -1,7 +1,9 @@
-import { mkdirSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { asc, desc, eq, sql } from 'drizzle-orm';
+import { validate as validateCronExpr } from 'node-cron';
 import type { Settings, TagCount } from '@chartreuse/shared';
 import { saveSetting } from '../config.js';
 import type { AppContext } from '../context.js';
@@ -10,24 +12,29 @@ const putSchema = z
   .object({
     watchCardsDir: z.string().min(1).optional(),
     watchLorebooksDir: z.string().min(1).optional(),
-    rescanIntervalSec: z.coerce.number().int().min(10).max(86_400).optional(),
+    scanCronCards: z.string().min(1).optional(),
+    scanCronLorebooks: z.string().min(1).optional(),
     renderHtml: z.boolean().optional(),
   })
   .refine((b) => Object.keys(b).length > 0, { message: 'no settings provided' });
 
-function currentSettings(ctx: AppContext): Settings {
+async function currentSettings(ctx: AppContext): Promise<Settings> {
   const { db, config } = ctx;
-  const count = (sql: string) => (db.prepare(sql).get() as { n: number }).n;
+  const count = async (query: ReturnType<typeof sql>) => {
+    const res = await db.db.execute<{ n: number }>(sql`select count(*)::int as n from (${query}) t`);
+    return Number(res.rows[0]?.n ?? 0);
+  };
   return {
     watchCardsDir: config.watchCardsDir,
     watchLorebooksDir: config.watchLorebooksDir,
-    rescanIntervalSec: config.rescanIntervalSec,
+    scanCronCards: config.scanCronCards,
+    scanCronLorebooks: config.scanCronLorebooks,
     renderHtml: config.renderHtml,
     counts: {
-      characters: count('SELECT COUNT(*) AS n FROM characters'),
-      lorebooks: count('SELECT COUNT(*) AS n FROM lorebooks'),
-      quarantined: count(
-        "SELECT COUNT(*) AS n FROM import_files WHERE status = 'quarantined'",
+      characters: await count(sql`select id from characters`),
+      lorebooks: await count(sql`select id from lorebooks`),
+      quarantined: await count(
+        sql`select id from import_files where status = 'quarantined'`,
       ),
     },
   };
@@ -36,7 +43,7 @@ function currentSettings(ctx: AppContext): Settings {
 export function settingsRoutes(ctx: AppContext): Hono {
   const app = new Hono();
 
-  app.get('/settings', (c) => c.json(currentSettings(ctx)));
+  app.get('/settings', async (c) => c.json(await currentSettings(ctx)));
 
   app.put('/settings', async (c) => {
     let body: unknown;
@@ -61,46 +68,62 @@ export function settingsRoutes(ctx: AppContext): Hono {
       if (value === undefined) continue;
       const abs = path.resolve(value);
       try {
-        mkdirSync(abs, { recursive: true });
+        await mkdir(abs, { recursive: true });
       } catch (err) {
         return c.json(
           { error: `cannot create or access directory for ${field}: ${String(err)}` },
           400,
         );
       }
-      saveSetting(ctx.db, key, abs);
+      await saveSetting(ctx.db, key, abs);
       ctx.config[field] = abs;
       restartWatchers = true;
     }
-    if (p.rescanIntervalSec !== undefined) {
-      saveSetting(ctx.db, 'rescan_interval_sec', String(p.rescanIntervalSec));
-      ctx.config.rescanIntervalSec = p.rescanIntervalSec;
+    for (const [field, key, validate] of [
+      ['scanCronCards', 'scan_cron_cards', validateCron],
+      ['scanCronLorebooks', 'scan_cron_lorebooks', validateCron],
+    ] as const) {
+      const value = p[field];
+      if (value === undefined) continue;
+      const err = validate(value);
+      if (err) return c.json({ error: err }, 400);
+      await saveSetting(ctx.db, key, value);
+      ctx.config[field] = value;
       restartWatchers = true;
     }
     if (p.renderHtml !== undefined) {
-      saveSetting(ctx.db, 'render_html', String(p.renderHtml));
+      await saveSetting(ctx.db, 'render_html', String(p.renderHtml));
       ctx.config.renderHtml = p.renderHtml;
     }
 
     if (restartWatchers) await ctx.onSettingsChanged?.();
-    return c.json(currentSettings(ctx));
+    return c.json(await currentSettings(ctx));
   });
 
-  app.get('/tags', (c) => {
-    const rows = ctx.db
-      .prepare(
-        `SELECT t.name, COUNT(ct.character_id) AS count
-         FROM tags t JOIN character_tags ct ON ct.tag_id = t.id
-         GROUP BY t.id ORDER BY count DESC, t.name COLLATE NOCASE`,
+  app.get('/tags', async (c) => {
+    const rows = await ctx.db.db
+      .select({
+        name: ctx.db.schema.tags.name,
+        count: sql<number>`count(${ctx.db.schema.characterTags.characterId})::int`,
+      })
+      .from(ctx.db.schema.tags)
+      .innerJoin(
+        ctx.db.schema.characterTags,
+        eq(ctx.db.schema.characterTags.tagId, ctx.db.schema.tags.id),
       )
-      .all() as TagCount[];
-    return c.json(rows);
+      .groupBy(ctx.db.schema.tags.id, ctx.db.schema.tags.name)
+      .orderBy(desc(sql`count(${ctx.db.schema.characterTags.characterId})`), asc(sql`lower(${ctx.db.schema.tags.name})`));
+    return c.json(rows as TagCount[]);
   });
 
-  app.post('/admin/reindex', (c) => {
-    ctx.repo.rebuildFts();
+  app.post('/admin/reindex', async (c) => {
+    await ctx.repo.rebuildFts();
     return c.json({ ok: true }, 202);
   });
 
   return app;
+}
+
+function validateCron(expr: string): string | null {
+  return validateCronExpr(expr) ? null : `invalid cron expression: ${expr}`;
 }

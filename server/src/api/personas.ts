@@ -1,6 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import type { Paginated, PersonaSummary } from '@chartreuse/shared';
 import type { AppContext } from '../context.js';
 import { toPersonaDetail, toPersonaGroupWithCount, toPersonaSummary } from './serialize.js';
@@ -43,12 +45,6 @@ const groupUpdateSchema = groupCreateSchema
   .partial()
   .refine((b) => Object.keys(b).length > 0, { message: 'no fields provided' });
 
-const PERSONA_SELECT = `
-  SELECT p.id, p.name, p.subtitle, p.description, p.has_avatar, p.created_at, p.updated_at,
-         p.group_id, g.name AS group_name, g.color AS group_color,
-         (SELECT COUNT(*) FROM persona_characters pc WHERE pc.persona_id = p.id) AS character_count
-  FROM personas p LEFT JOIN persona_groups g ON g.id = p.group_id`;
-
 function likePattern(q: string): string {
   return `%${q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 }
@@ -56,38 +52,72 @@ function likePattern(q: string): string {
 export function personasRoutes(ctx: AppContext): Hono {
   const { db, repo, storage } = ctx;
   const app = new Hono();
+  const p = db.schema.personas;
 
-  const getPersonaRow = (id: number) =>
-    db.prepare(`${PERSONA_SELECT} WHERE p.id = ?`).get(id) as
-      | Record<string, unknown>
-      | undefined;
+  const personaColumns = {
+    id: p.id,
+    name: p.name,
+    subtitle: p.subtitle,
+    description: p.description,
+    has_avatar: p.hasAvatar,
+    created_at: p.createdAt,
+    updated_at: p.updatedAt,
+    group_id: p.groupId,
+    group_name: db.schema.personaGroups.name,
+    group_color: db.schema.personaGroups.color,
+    character_count: sql<number>`(select count(*)::int from persona_characters pc where pc.persona_id = ${p.id})`,
+  };
 
-  const getPersonaCharacters = (id: number) =>
-    db
-      .prepare(
-        `SELECT c.id, c.name, c.has_avatar
-         FROM persona_characters pc JOIN characters c ON c.id = pc.character_id
-         WHERE pc.persona_id = ? ORDER BY c.name COLLATE NOCASE`,
-      )
-      .all(id) as { id: number; name: string; has_avatar: number }[];
+  const getPersonaRow = async (id: number) => {
+    const rows = await db.db
+      .select(personaColumns)
+      .from(p)
+      .leftJoin(db.schema.personaGroups, eq(db.schema.personaGroups.id, p.groupId))
+      .where(eq(p.id, id));
+    return rows[0];
+  };
 
-  const detailResponse = (id: number) => {
-    const row = getPersonaRow(id);
-    return row ? toPersonaDetail(row, getPersonaCharacters(id)) : null;
+  const getPersonaCharacters = async (id: number) =>
+    (
+      await db.db
+        .select({
+          id: db.schema.characters.id,
+          name: db.schema.characters.name,
+          has_avatar: db.schema.characters.hasAvatar,
+        })
+        .from(db.schema.personaCharacters)
+        .innerJoin(db.schema.characters, eq(db.schema.characters.id, db.schema.personaCharacters.characterId))
+        .where(eq(db.schema.personaCharacters.personaId, id))
+        .orderBy(sql`lower(${db.schema.characters.name})`)
+    ).map((r) => ({ id: r.id, name: r.name, has_avatar: r.has_avatar ? 1 : 0 }));
+
+  const detailResponse = async (id: number) => {
+    const row = await getPersonaRow(id);
+    return row ? toPersonaDetail(row, await getPersonaCharacters(id)) : null;
   };
 
   /** Returns an error string, or null when all referenced ids are valid. */
-  const validateRefs = (groupId?: number | null, characterIds?: number[]): string | null => {
+  const validateRefs = async (
+    groupId?: number | null,
+    characterIds?: number[],
+  ): Promise<string | null> => {
     if (groupId != null) {
-      const g = db.prepare('SELECT 1 FROM persona_groups WHERE id = ?').get(groupId);
-      if (!g) return `unknown group id ${groupId}`;
+      const g = await db.db
+        .select({ id: db.schema.personaGroups.id })
+        .from(db.schema.personaGroups)
+        .where(eq(db.schema.personaGroups.id, groupId));
+      if (!g[0]) return `unknown group id ${groupId}`;
     }
     if (characterIds && characterIds.length > 0) {
-      const found = db
-        .prepare(
-          `SELECT id FROM characters WHERE id IN (${characterIds.map(() => '?').join(', ')})`,
-        )
-        .all(...characterIds) as { id: number }[];
+      const found = await db.db
+        .select({ id: db.schema.characters.id })
+        .from(db.schema.characters)
+        .where(
+          sql`${db.schema.characters.id} in (${sql.join(
+            characterIds.map((id) => sql`${id}`),
+            sql`, `,
+          )})`,
+        );
       const ok = new Set(found.map((r) => r.id));
       const missing = characterIds.filter((id) => !ok.has(id));
       if (missing.length > 0) return `unknown character id(s): ${missing.join(', ')}`;
@@ -95,45 +125,52 @@ export function personasRoutes(ctx: AppContext): Hono {
     return null;
   };
 
-  app.get('/', (c) => {
+  app.get('/', async (c) => {
     const parsed = listQuerySchema.safeParse(c.req.query());
     if (!parsed.success) {
       return c.json({ error: 'invalid query', issues: parsed.error.issues }, 400);
     }
-    const p = parsed.data;
-    const filters: string[] = [];
-    const args: unknown[] = [];
-    if (p.q?.trim()) {
-      filters.push("(p.name LIKE ? ESCAPE '\\' OR p.description LIKE ? ESCAPE '\\')");
-      const pattern = likePattern(p.q.trim());
-      args.push(pattern, pattern);
+    const q = parsed.data;
+    const filters = [sql`true`];
+    if (q.q?.trim()) {
+      const pattern = likePattern(q.q.trim());
+      // ILIKE = case-insensitive LIKE (SQLite's LIKE was already CI).
+      filters.push(
+        sql`(${p.name} ilike ${pattern} escape '\\' or ${p.description} ilike ${pattern} escape '\\')`,
+      );
     }
-    if (p.group_id !== undefined) {
-      filters.push('p.group_id = ?');
-      args.push(p.group_id);
-    }
-    const where = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
+    if (q.group_id !== undefined) filters.push(eq(p.groupId, q.group_id));
+    const where = and(...filters);
 
-    const order = p.order ?? (p.sort === 'name' ? 'asc' : 'desc');
-    const orderBy =
-      p.sort === 'name'
-        ? `p.name COLLATE NOCASE ${order}, p.id asc`
-        : `p.${p.sort} ${order}, p.id ${order}`;
+    const order = q.order ?? (q.sort === 'name' ? 'asc' : 'desc');
+    const orderBy: ReturnType<typeof asc>[] =
+      q.sort === 'name'
+        ? [order === 'asc' ? asc(sql`lower(${p.name})`) : desc(sql`lower(${p.name})`), asc(p.id)]
+        : [
+            order === 'asc'
+              ? asc(p[q.sort === 'created_at' ? 'createdAt' : 'updatedAt'])
+              : desc(p[q.sort === 'created_at' ? 'createdAt' : 'updatedAt']),
+            asc(p.id),
+          ];
 
-    const total = (
-      db
-        .prepare(`SELECT COUNT(*) AS n FROM personas p ${where}`)
-        .get(...args) as { n: number }
-    ).n;
-    const rows = db
-      .prepare(`${PERSONA_SELECT} ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`)
-      .all(...args, p.limit, (p.page - 1) * p.limit) as Record<string, unknown>[];
+    const totalRow = await db.db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(p)
+      .where(where);
+    const rows = await db.db
+      .select(personaColumns)
+      .from(p)
+      .leftJoin(db.schema.personaGroups, eq(db.schema.personaGroups.id, p.groupId))
+      .where(where)
+      .orderBy(...orderBy)
+      .limit(q.limit)
+      .offset((q.page - 1) * q.limit);
 
     const body: Paginated<PersonaSummary> = {
-      items: rows.map(toPersonaSummary),
-      total,
-      page: p.page,
-      limit: p.limit,
+      items: rows.map((row) => toPersonaSummary(row)),
+      total: totalRow[0]?.n ?? 0,
+      page: q.page,
+      limit: q.limit,
     };
     return c.json(body);
   });
@@ -149,31 +186,31 @@ export function personasRoutes(ctx: AppContext): Hono {
     if (!parsed.success) {
       return c.json({ error: 'invalid persona', issues: parsed.error.issues }, 400);
     }
-    const p = parsed.data;
-    const refError = validateRefs(p.groupId, p.characterIds);
+    const d = parsed.data;
+    const refError = await validateRefs(d.groupId, d.characterIds);
     if (refError) return c.json({ error: refError }, 400);
 
-    const id = repo.transaction(() => {
-      const newId = repo.insertPersona({
-        name: p.name,
-        subtitle: p.subtitle,
-        description: p.description,
-        groupId: p.groupId ?? null,
+    const id = await repo.transaction(async () => {
+      const newId = await repo.insertPersona({
+        name: d.name,
+        subtitle: d.subtitle,
+        description: d.description,
+        groupId: d.groupId ?? null,
       });
-      if (p.characterIds) repo.replacePersonaCharacters(newId, p.characterIds);
+      if (d.characterIds) await repo.replacePersonaCharacters(newId, d.characterIds);
       return newId;
     });
-    return c.json(detailResponse(id), 201);
+    return c.json(await detailResponse(id), 201);
   });
 
-  app.get('/:id', (c) => {
-    const detail = detailResponse(Number(c.req.param('id')));
+  app.get('/:id', async (c) => {
+    const detail = await detailResponse(Number(c.req.param('id')));
     return detail ? c.json(detail) : c.json({ error: 'not found' }, 404);
   });
 
   app.put('/:id', async (c) => {
     const id = Number(c.req.param('id'));
-    const current = getPersonaRow(id);
+    const current = await getPersonaRow(id);
     if (!current) return c.json({ error: 'not found' }, 404);
 
     let body: unknown;
@@ -186,67 +223,74 @@ export function personasRoutes(ctx: AppContext): Hono {
     if (!parsed.success) {
       return c.json({ error: 'invalid persona', issues: parsed.error.issues }, 400);
     }
-    const p = parsed.data;
-    const refError = validateRefs(p.groupId, p.characterIds);
+    const d = parsed.data;
+    const refError = await validateRefs(d.groupId, d.characterIds);
     if (refError) return c.json({ error: refError }, 400);
 
-    repo.transaction(() => {
-      repo.updatePersona(id, {
-        name: p.name ?? (current.name as string),
-        subtitle: p.subtitle ?? (current.subtitle as string),
-        description: p.description ?? (current.description as string),
+    await repo.transaction(async () => {
+      await repo.updatePersona(id, {
+        name: d.name ?? (current.name as string),
+        subtitle: d.subtitle ?? (current.subtitle as string),
+        description: d.description ?? (current.description as string),
         // null clears the group; undefined keeps the current one
         groupId:
-          p.groupId === undefined ? ((current.group_id as number | null) ?? null) : p.groupId,
+          d.groupId === undefined ? ((current.group_id as number | null) ?? null) : d.groupId,
       });
-      if (p.characterIds) repo.replacePersonaCharacters(id, p.characterIds);
+      if (d.characterIds) await repo.replacePersonaCharacters(id, d.characterIds);
     });
-    return c.json(detailResponse(id));
+    return c.json(await detailResponse(id));
   });
 
-  app.delete('/:id', (c) => {
+  app.delete('/:id', async (c) => {
     const id = Number(c.req.param('id'));
-    const deleted = repo.transaction(() => repo.deletePersona(id));
+    const deleted = await repo.transaction(() => repo.deletePersona(id));
     if (!deleted) return c.json({ error: 'not found' }, 404);
-    storage.removePersonaAvatar(id);
+    await storage.removePersonaAvatar(id);
     return c.json({ ok: true });
   });
 
   // Single link/unlink (used by the character page's modal); the connection
   // stays owned by the persona side.
-  app.post('/:id/characters/:characterId', (c) => {
+  app.post('/:id/characters/:characterId', async (c) => {
     const id = Number(c.req.param('id'));
     const characterId = Number(c.req.param('characterId'));
-    if (!db.prepare('SELECT 1 FROM personas WHERE id = ?').get(id)) {
+    if (
+      !(await db.db.select({ id: p.id }).from(p).where(eq(p.id, id)))[0]
+    ) {
       return c.json({ error: 'persona not found' }, 404);
     }
-    if (!db.prepare('SELECT 1 FROM characters WHERE id = ?').get(characterId)) {
+    if (
+      !(await db.db
+        .select({ id: db.schema.characters.id })
+        .from(db.schema.characters)
+        .where(eq(db.schema.characters.id, characterId)))[0]
+    ) {
       return c.json({ error: 'character not found' }, 404);
     }
-    repo.transaction(() => repo.addPersonaCharacter(id, characterId));
+    await repo.transaction(() => repo.addPersonaCharacter(id, characterId));
     return c.json({ ok: true });
   });
 
-  app.delete('/:id/characters/:characterId', (c) => {
+  app.delete('/:id/characters/:characterId', async (c) => {
     const id = Number(c.req.param('id'));
     const characterId = Number(c.req.param('characterId'));
-    if (!db.prepare('SELECT 1 FROM personas WHERE id = ?').get(id)) {
+    if (
+      !(await db.db.select({ id: p.id }).from(p).where(eq(p.id, id)))[0]
+    ) {
       return c.json({ error: 'persona not found' }, 404);
     }
-    const removed = repo.transaction(() => repo.removePersonaCharacter(id, characterId));
+    const removed = await repo.transaction(() => repo.removePersonaCharacter(id, characterId));
     if (!removed) return c.json({ error: 'not linked' }, 404);
     return c.json({ ok: true });
   });
 
-  app.get('/:id/avatar', (c) => {
+  app.get('/:id/avatar', async (c) => {
     const id = Number(c.req.param('id'));
-    const row = db.prepare('SELECT has_avatar FROM personas WHERE id = ?').get(id) as
-      | { has_avatar: number }
-      | undefined;
-    if (!row?.has_avatar) return c.json({ error: 'no avatar' }, 404);
-    const p = storage.personaAvatarPath(id);
-    if (!existsSync(p)) return c.json({ error: 'no avatar' }, 404);
-    return c.body(new Uint8Array(readFileSync(p)), 200, {
+    const rows = await db.db.select({ has_avatar: p.hasAvatar }).from(p).where(eq(p.id, id));
+    if (!rows[0]?.has_avatar) return c.json({ error: 'no avatar' }, 404);
+    const path = storage.personaAvatarPath(id);
+    if (!existsSync(path)) return c.json({ error: 'no avatar' }, 404);
+    return c.body(new Uint8Array(await readFile(path)), 200, {
       'Content-Type': 'image/png',
       'Cache-Control': 'private, max-age=86400',
     });
@@ -254,7 +298,9 @@ export function personasRoutes(ctx: AppContext): Hono {
 
   app.put('/:id/avatar', async (c) => {
     const id = Number(c.req.param('id'));
-    if (!db.prepare('SELECT 1 FROM personas WHERE id = ?').get(id)) {
+    if (
+      !(await db.db.select({ id: p.id }).from(p).where(eq(p.id, id)))[0]
+    ) {
       return c.json({ error: 'not found' }, 404);
     }
     const bytes = Buffer.from(await c.req.arrayBuffer());
@@ -264,18 +310,20 @@ export function personasRoutes(ctx: AppContext): Hono {
     if (bytes.length < 8 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
       return c.json({ error: 'not a PNG file' }, 400);
     }
-    storage.storePersonaAvatar(id, bytes);
-    repo.transaction(() => repo.setPersonaAvatar(id, true));
+    await storage.storePersonaAvatar(id, bytes);
+    await repo.transaction(() => repo.setPersonaAvatar(id, true));
     return c.json({ ok: true });
   });
 
-  app.delete('/:id/avatar', (c) => {
+  app.delete('/:id/avatar', async (c) => {
     const id = Number(c.req.param('id'));
-    if (!db.prepare('SELECT 1 FROM personas WHERE id = ?').get(id)) {
+    if (
+      !(await db.db.select({ id: p.id }).from(p).where(eq(p.id, id)))[0]
+    ) {
       return c.json({ error: 'not found' }, 404);
     }
-    storage.removePersonaAvatar(id);
-    repo.transaction(() => repo.setPersonaAvatar(id, false));
+    await storage.removePersonaAvatar(id);
+    await repo.transaction(() => repo.setPersonaAvatar(id, false));
     return c.json({ ok: true });
   });
 
@@ -286,14 +334,16 @@ export function personaGroupsRoutes(ctx: AppContext): Hono {
   const { db, repo } = ctx;
   const app = new Hono();
 
-  app.get('/', (c) => {
-    const rows = db
-      .prepare(
-        `SELECT g.id, g.name, g.color,
-           (SELECT COUNT(*) FROM personas p WHERE p.group_id = g.id) AS persona_count
-         FROM persona_groups g ORDER BY g.name COLLATE NOCASE`,
-      )
-      .all() as Record<string, unknown>[];
+  app.get('/', async (c) => {
+    const rows = await db.db
+      .select({
+        id: db.schema.personaGroups.id,
+        name: db.schema.personaGroups.name,
+        color: db.schema.personaGroups.color,
+        persona_count: sql<number>`(select count(*)::int from personas p where p.group_id = ${db.schema.personaGroups.id})`,
+      })
+      .from(db.schema.personaGroups)
+      .orderBy(sql`lower(${db.schema.personaGroups.name})`);
     return c.json(rows.map(toPersonaGroupWithCount));
   });
 
@@ -308,7 +358,7 @@ export function personaGroupsRoutes(ctx: AppContext): Hono {
     if (!parsed.success) {
       return c.json({ error: 'invalid group', issues: parsed.error.issues }, 400);
     }
-    const id = repo.transaction(() => repo.insertPersonaGroup(parsed.data));
+    const id = await repo.transaction(() => repo.insertPersonaGroup(parsed.data));
     return c.json({ id, ...parsed.data, personaCount: 0 }, 201);
   });
 
@@ -324,16 +374,19 @@ export function personaGroupsRoutes(ctx: AppContext): Hono {
     if (!parsed.success) {
       return c.json({ error: 'invalid group', issues: parsed.error.issues }, 400);
     }
-    const updated = repo.transaction(() => repo.updatePersonaGroup(id, parsed.data));
+    const updated = await repo.transaction(() => repo.updatePersonaGroup(id, parsed.data));
     if (!updated) return c.json({ error: 'not found' }, 404);
-    const row = db.prepare('SELECT * FROM persona_groups WHERE id = ?').get(id);
-    return c.json(row);
+    const row = await db.db
+      .select()
+      .from(db.schema.personaGroups)
+      .where(eq(db.schema.personaGroups.id, id));
+    return c.json(row[0]);
   });
 
-  app.delete('/:id', (c) => {
+  app.delete('/:id', async (c) => {
     const id = Number(c.req.param('id'));
     // Personas in this group survive (group_id → NULL via FK).
-    const deleted = repo.transaction(() => repo.deletePersonaGroup(id));
+    const deleted = await repo.transaction(() => repo.deletePersonaGroup(id));
     if (!deleted) return c.json({ error: 'not found' }, 404);
     return c.json({ ok: true });
   });

@@ -10,14 +10,16 @@ export function SettingsPage() {
 
   const [cardsDir, setCardsDir] = useState('');
   const [lorebooksDir, setLorebooksDir] = useState('');
-  const [interval, setIntervalSec] = useState('');
+  const [cronCards, setCronCards] = useState('');
+  const [cronLorebooks, setCronLorebooks] = useState('');
   const [message, setMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (settings.data) {
       setCardsDir(settings.data.watchCardsDir);
       setLorebooksDir(settings.data.watchLorebooksDir);
-      setIntervalSec(String(settings.data.rescanIntervalSec));
+      setCronCards(settings.data.scanCronCards);
+      setCronLorebooks(settings.data.scanCronLorebooks);
     }
   }, [settings.data]);
 
@@ -26,7 +28,8 @@ export function SettingsPage() {
       api.putSettings({
         watchCardsDir: cardsDir,
         watchLorebooksDir: lorebooksDir,
-        rescanIntervalSec: Number(interval),
+        scanCronCards: cronCards,
+        scanCronLorebooks: cronLorebooks,
       }),
     onSuccess: () => {
       setMessage('Saved — watchers restarted.');
@@ -79,15 +82,23 @@ export function SettingsPage() {
             className="w-full rounded-lg border border-line bg-paper px-3 py-2 font-mono text-xs focus:border-accent focus:outline-none"
           />
         </Field>
-        <Field label="Full rescan interval (seconds)">
+        <Field label="Full scan schedule — cards (cron)">
           <input
-            type="number"
-            min={10}
-            value={interval}
-            onChange={(e) => setIntervalSec(e.target.value)}
-            className="w-40 rounded-lg border border-line bg-paper px-3 py-2 text-sm focus:border-accent focus:outline-none"
+            value={cronCards}
+            onChange={(e) => setCronCards(e.target.value)}
+            className="w-full rounded-lg border border-line bg-paper px-3 py-2 font-mono text-xs focus:border-accent focus:outline-none"
           />
         </Field>
+        <Field label="Full scan schedule — lorebooks (cron)">
+          <input
+            value={cronLorebooks}
+            onChange={(e) => setCronLorebooks(e.target.value)}
+            className="w-full rounded-lg border border-line bg-paper px-3 py-2 font-mono text-xs focus:border-accent focus:outline-none"
+          />
+        </Field>
+        <p className="text-xs text-ink-muted">
+          Schedules use standard cron syntax (e.g. <code>*/5 * * * *</code> = every 5 minutes).
+        </p>
         <div className="flex items-center gap-3">
           <button
             type="button"

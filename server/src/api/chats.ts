@@ -1,6 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { desc, eq } from 'drizzle-orm';
 import type { ChatDetail, ChatSummary } from '@chartreuse/shared';
 import type { AppContext } from '../context.js';
 import { ChatParseError, parseChat } from '../chats/parseChat.js';
@@ -27,25 +29,40 @@ function attachmentHeaders(filename: string): Record<string, string> {
 export function chatsRoutes(ctx: AppContext): Hono {
   const { db, repo, storage } = ctx;
   const app = new Hono();
+  const chatTable = db.schema.chats;
 
-  const chatRow = (id: number) =>
-    db.prepare('SELECT * FROM chats WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  const chatRow = async (id: number) => {
+    const rows = await db.db.select().from(chatTable).where(eq(chatTable.id, id));
+    return rows[0];
+  };
 
-  app.get('/characters/:id/chats', (c) => {
+  app.get('/characters/:id/chats', async (c) => {
     const characterId = Number(c.req.param('id'));
-    if (!db.prepare('SELECT 1 FROM characters WHERE id = ?').get(characterId)) {
+    if (
+      !(await db.db
+        .select({ id: db.schema.characters.id })
+        .from(db.schema.characters)
+        .where(eq(db.schema.characters.id, characterId)))[0]
+    ) {
       return c.json({ error: 'character not found' }, 404);
     }
-    const rows = db
-      .prepare('SELECT * FROM chats WHERE character_id = ? ORDER BY created_at DESC, id DESC')
-      .all(characterId) as Record<string, unknown>[];
-    const body: ChatSummary[] = rows.map(toChatSummary);
+    const rows = await db.db
+      .select()
+      .from(chatTable)
+      .where(eq(chatTable.characterId, characterId))
+      .orderBy(desc(chatTable.createdAt), desc(chatTable.id));
+    const body: ChatSummary[] = rows.map((row) => toChatSummary(row));
     return c.json(body);
   });
 
   app.post('/characters/:id/chats', async (c) => {
     const characterId = Number(c.req.param('id'));
-    if (!db.prepare('SELECT 1 FROM characters WHERE id = ?').get(characterId)) {
+    if (
+      !(await db.db
+        .select({ id: db.schema.characters.id })
+        .from(db.schema.characters)
+        .where(eq(db.schema.characters.id, characterId)))[0]
+    ) {
       return c.json({ error: 'character not found' }, 404);
     }
 
@@ -74,7 +91,7 @@ export function chatsRoutes(ctx: AppContext): Hono {
     }
 
     const filename = file.name && file.name.trim() ? file.name : 'chat.jsonl';
-    const id = repo.transaction(() =>
+    const id = await repo.transaction(() =>
       repo.insertChat({
         characterId,
         originalFilename: filename,
@@ -86,42 +103,42 @@ export function chatsRoutes(ctx: AppContext): Hono {
       }),
     );
     try {
-      storage.storeChat(id, bytes);
+      await storage.storeChat(id, bytes);
     } catch (err) {
       // Roll the row back so the DB never references a file we failed to write.
-      repo.transaction(() => repo.deleteChat(id));
+      await repo.transaction(() => repo.deleteChat(id));
       throw err;
     }
-    return c.json(toChatSummary(chatRow(id)!), 201);
+    return c.json(toChatSummary((await chatRow(id))!), 201);
   });
 
-  app.get('/chats/:chatId', (c) => {
+  app.get('/chats/:chatId', async (c) => {
     const id = Number(c.req.param('chatId'));
-    const row = chatRow(id);
+    const row = await chatRow(id);
     if (!row) return c.json({ error: 'not found' }, 404);
     const p = storage.chatPath(id);
     if (!existsSync(p)) return c.json({ error: 'chat file missing from storage' }, 410);
-    const parsed = parseChat(readFileSync(p, 'utf8'));
+    const parsed = parseChat(await readFile(p, 'utf8'));
     const body: ChatDetail = { ...toChatSummary(row), messages: parsed.messages };
     return c.json(body);
   });
 
-  app.get('/chats/:chatId/download', (c) => {
+  app.get('/chats/:chatId/download', async (c) => {
     const id = Number(c.req.param('chatId'));
-    const row = chatRow(id);
+    const row = await chatRow(id);
     if (!row) return c.json({ error: 'not found' }, 404);
     const p = storage.chatPath(id);
     if (!existsSync(p)) return c.json({ error: 'chat file missing from storage' }, 410);
     return c.body(
-      new Uint8Array(readFileSync(p)),
+      new Uint8Array(await readFile(p)),
       200,
-      attachmentHeaders((row.original_filename as string) ?? `chat-${id}.jsonl`),
+      attachmentHeaders(row.originalFilename ?? `chat-${id}.jsonl`),
     );
   });
 
   app.patch('/chats/:chatId', async (c) => {
     const id = Number(c.req.param('chatId'));
-    if (!chatRow(id)) return c.json({ error: 'not found' }, 404);
+    if (!(await chatRow(id))) return c.json({ error: 'not found' }, 404);
 
     let body: unknown;
     try {
@@ -133,15 +150,15 @@ export function chatsRoutes(ctx: AppContext): Hono {
     if (!parsed.success) {
       return c.json({ error: 'invalid name', issues: parsed.error.issues }, 400);
     }
-    repo.transaction(() => repo.renameChat(id, parsed.data.originalFilename));
-    return c.json(toChatSummary(chatRow(id)!));
+    await repo.transaction(() => repo.renameChat(id, parsed.data.originalFilename));
+    return c.json(toChatSummary((await chatRow(id))!));
   });
 
-  app.delete('/chats/:chatId', (c) => {
+  app.delete('/chats/:chatId', async (c) => {
     const id = Number(c.req.param('chatId'));
-    const deleted = repo.transaction(() => repo.deleteChat(id));
+    const deleted = await repo.transaction(() => repo.deleteChat(id));
     if (!deleted) return c.json({ error: 'not found' }, 404);
-    storage.removeChat(id);
+    await storage.removeChat(id);
     return c.json({ ok: true });
   });
 

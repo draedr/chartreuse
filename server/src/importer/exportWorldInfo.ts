@@ -17,35 +17,45 @@ const POSITION_TO_NUMBER: Record<string, number> = {
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Row = Record<string, any>;
 
+/** Reads a (possibly absent) key from camel/snake row variants. */
+const pick = (row: Row, snake: string, camel: string): any =>
+  row[snake] !== undefined ? row[snake] : row[camel];
+
 export function buildWorldInfoExport(header: Row, entryRows: Row[]): unknown {
   const entries: Record<string, unknown> = {};
   entryRows.forEach((row, i) => {
-    const posLabel: string = row.insert_position ?? '';
+    const posLabel: string = pick(row, 'insert_position', 'insertPosition') ?? '';
     const numeric = POSITION_TO_NUMBER[posLabel];
+    const probability = pick(row, 'probability', 'probability');
+    const caseSensitive = pick(row, 'case_sensitive', 'caseSensitive');
     entries[String(i)] = {
       uid: i,
-      key: parseArr(row.keys_json),
-      keysecondary: parseArr(row.secondary_keys_json),
+      key: parseArr(pick(row, 'keys_json', 'keysJson')),
+      keysecondary: parseArr(pick(row, 'secondary_keys_json', 'secondaryKeysJson')),
       comment: row.comment ?? '',
       content: row.content ?? '',
       constant: !!row.constant,
       selective: !!row.selective,
-      order: row.insertion_order ?? 0,
+      order: pick(row, 'insertion_order', 'insertionOrder') ?? 0,
       position: numeric ?? (Number.isInteger(Number(posLabel)) && posLabel !== '' ? Number(posLabel) : 0),
       disable: !row.enabled,
-      probability: row.probability ?? 100,
-      useProbability: row.probability != null,
-      ...(row.case_sensitive != null ? { caseSensitive: !!row.case_sensitive } : {}),
+      probability: probability ?? 100,
+      useProbability: probability != null,
+      ...(caseSensitive != null ? { caseSensitive: !!caseSensitive } : {}),
     };
   });
 
   return {
     name: header.name,
     description: header.description ?? '',
-    ...(header.scan_depth != null ? { scan_depth: header.scan_depth } : {}),
-    ...(header.token_budget != null ? { token_budget: header.token_budget } : {}),
-    ...(header.recursive_scanning != null
-      ? { recursive_scanning: !!header.recursive_scanning }
+    ...(pick(header, 'scan_depth', 'scanDepth') != null
+      ? { scan_depth: pick(header, 'scan_depth', 'scanDepth') }
+      : {}),
+    ...(pick(header, 'token_budget', 'tokenBudget') != null
+      ? { token_budget: pick(header, 'token_budget', 'tokenBudget') }
+      : {}),
+    ...(pick(header, 'recursive_scanning', 'recursiveScanning') != null
+      ? { recursive_scanning: !!pick(header, 'recursive_scanning', 'recursiveScanning') }
       : {}),
     entries,
   };

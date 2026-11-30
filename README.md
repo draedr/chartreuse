@@ -11,10 +11,13 @@ makes them searchable from a local web UI.
 - Imports standalone lorebooks/world-info JSON files.
 - Extracts embedded `character_book` lorebooks from character cards.
 - Preserves byte-identical original files for export.
-- Indexes character and lorebook fields with SQLite FTS5.
+- Indexes character and lorebook fields with PostgreSQL full-text search
+  (`tsvector` + GIN, weighted per column, diacritics-stripped).
 - Supports tag, creator, origin, lorebook, and entry-key filtering.
 - Quarantines malformed files instead of crashing the importer.
 - Provides a read-only browser for managing a local card and lorebook archive.
+- Scans watch folders on chokidar polling events **and** on cron schedules
+  (configurable per folder), all in the background.
 - Manages user-created personas: markdown descriptions with a highlighted editor
   and rendered preview, PNG avatars, colored groups, and connections to character
   cards (stored on the persona side; shown on the character detail page).
@@ -24,30 +27,35 @@ makes them searchable from a local web UI.
 The easiest way to run Chartreuse is with Docker Compose:
 
 ```bash
-docker compose up --build
+# set a password for the database first
+echo "POSTGRES_PASSWORD=choose-a-password" > .env
+
+docker compose up --build -d
 ```
 
-Open <http://localhost:3000>, then drop files into:
+Open <http://localhost:3333>, then drop files into:
 
 - `./watch/cards` for character cards (`.png` or `.json`)
 - `./watch/lorebooks` for lorebooks/world-info files (`.json`)
 
-Application data is stored in the `chartreuse-data` Docker volume. The default
-container watch paths are `/watch/cards` and `/watch/lorebooks`; change the host
-folders by editing the bind mounts in `docker-compose.yml`.
+The PostgreSQL database lives in the `chartreuse-pg` Docker volume; application
+data (stored originals, avatars, chats, quarantine) lives in `chartreuse-data`.
+The default container watch paths are `/watch/cards` and `/watch/lorebooks`;
+change the host folders by editing the bind mounts in `docker-compose.yml`.
 
 ## Development
 
 Chartreuse is an npm workspace with three packages:
 
 - `shared`: shared TypeScript types
-- `server`: Hono API, importer, watcher, SQLite storage
+- `server`: Hono API, importer, watcher/cron scheduler, Drizzle + PostgreSQL storage
 - `web`: React/Vite frontend
 
 Requirements:
 
 - Node.js 22 or newer
 - npm
+- Docker (for the test suite and the local database)
 
 Install dependencies:
 
@@ -61,10 +69,12 @@ Build all packages:
 npm run build
 ```
 
-Run the API and watcher:
+Run the API and watcher (requires a PostgreSQL at `DATABASE_URL`; the
+easiest is the compose db):
 
 ```bash
-npm run dev:server
+docker compose up -d db
+DATABASE_URL=postgres://chartreuse:choose-a-password@localhost:5432/chartreuse npm run dev:server
 ```
 
 Run the Vite development server:
@@ -73,8 +83,9 @@ Run the Vite development server:
 npm run dev:web
 ```
 
-In development, the API serves on <http://localhost:3000> and the Vite app serves
-on <http://localhost:5173>. The Vite app proxies API requests to the backend.
+In development, the API serves on <http://localhost:3000> and the Vite app
+serves on <http://localhost:5173>. The Vite app proxies API requests to the
+backend.
 
 ## Configuration
 
@@ -84,14 +95,17 @@ Configuration is read from environment variables on first boot. See
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `3000` | HTTP port for the backend |
-| `DATA_DIR` | `./data` | SQLite database, originals, avatars, and quarantine storage |
-| `WATCH_CARDS_DIR` | `./watch/cards` | Folder scanned for character cards |
-| `WATCH_LOREBOOKS_DIR` | `./watch/lorebooks` | Folder scanned for lorebooks |
-| `RESCAN_INTERVAL_SEC` | `300` | Interval for periodic full rescans |
+| `DATABASE_URL` | *(required)* | PostgreSQL connection string |
+| `DATA_DIR` | `./data` | Stored originals, avatars, chats, and quarantine storage |
+| `WATCH_CARDS_DIR` | `./watch/cards` | Folder watched for character cards |
+| `WATCH_LOREBOOKS_DIR` | `./watch/lorebooks` | Folder watched for lorebooks |
+| `SCAN_CRON_CARDS` | `*/5 * * * *` | Cron schedule for periodic full scans of the cards folder |
+| `SCAN_CRON_LOREBOOKS` | `*/5 * * * *` | Cron schedule for periodic full scans of the lorebooks folder |
 
-Watch-folder paths and the rescan interval can also be changed from the Settings
+Watch-folder paths and scan schedules can also be changed from the Settings
 page. Stored settings take precedence over environment values after the first
-boot.
+boot. Schedules use standard cron syntax (5 fields, minute-level granularity)
+and are validated on save.
 
 ## Manual Import
 
@@ -128,7 +142,9 @@ npm test
 ```
 
 The tests cover PNG metadata parsing, character/lorebook normalization, the
-import pipeline, FTS query construction, and API round trips.
+import pipeline, tsquery construction, and API round trips. Integration suites
+spin up a throwaway PostgreSQL container via **testcontainers**, so Docker must
+be available on the host.
 
 Regenerate test fixtures:
 
@@ -150,9 +166,21 @@ Lorebook imports:
 - Keyed-object and array-style world-info entry formats
 - Embedded character books from imported character cards
 
-Duplicate files are detected by content hash. When a batch of files is found in a
-watch folder, that watcher pauses until the batch finishes, while the other
+Duplicate files are detected by content hash. When a batch of files is found in
+a watch folder, that watcher pauses until the batch finishes, while the other
 watcher can continue independently.
+
+## Migrating from SQLite (v0.x)
+
+The PostgreSQL rewrite starts with an empty database — existing SQLite libraries
+are **not** migrated automatically. To move an old library:
+
+1. Start the new stack (`docker compose up --build -d`) and let it migrate.
+2. Drop your card and lorebook files back into the watch folders — content-hash
+   dedup means re-importing the same files rebuilds the same library.
+3. Re-upload personas, avatar PNGs, and chat backups from the old `DATA_DIR`
+   (their rows and files were user-created, so they need re-creating via the UI
+   or the import script).
 
 ## API Overview
 
@@ -174,6 +202,7 @@ watcher can continue independently.
 | `GET/PUT/DELETE /api/personas/:id` | Persona details, edit, remove |
 | `GET/PUT/DELETE /api/personas/:id/avatar` | Persona PNG avatar (PUT takes a raw `image/png` body) |
 | `GET/POST /api/persona-groups`, `PUT/DELETE /api/persona-groups/:id` | Colored persona groups (deleting a group ungroups its personas) |
+| `GET /api/characters/:id/chats`, `GET/PATCH/DELETE /api/chats/:id` | SillyTavern chat backups (upload, view, rename, download, delete) |
 | `GET /api/imports` | Import activity |
 | `GET /api/imports/status` | Active watcher/import status |
 | `GET /api/imports/quarantine` | Quarantined files |
@@ -181,17 +210,22 @@ watcher can continue independently.
 | `POST /api/imports/quarantine/:id/retry` | Retry a quarantined file |
 | `GET /api/settings` | Read watcher settings |
 | `PUT /api/settings` | Update watcher settings |
-| `POST /api/admin/reindex` | Rebuild the FTS index |
+| `POST /api/admin/reindex` | Rebuild the full-text index |
 
 ## Architecture
 
-Chartreuse runs as one Node.js process in production:
+Chartreuse runs as one Node.js process in production, next to a PostgreSQL
+container:
 
 - Hono serves the HTTP API.
 - The built React SPA is served from the backend.
-- Chokidar watches card and lorebook folders.
+- Chokidar watches card and lorebook folders (polling; Docker bind mounts don't
+  propagate inotify events).
+- **node-cron** schedules periodic full scans per folder; scans also run on a
+  manual `POST /api/imports/rescan` and at startup.
 - Imports run through a serial in-process queue.
-- Better SQLite3 stores metadata, import state, and FTS indexes.
+- PostgreSQL (Drizzle ORM) stores metadata, import state, and `tsvector`
+  full-text indexes; migrations run on boot.
 - Original files, avatars, and quarantined files live under `DATA_DIR`.
 
 The frontend is a React/Vite application using TanStack Query and Tailwind CSS.
@@ -205,7 +239,7 @@ Shared API-facing types live in the `shared` workspace package.
 |-- shared/              # Shared TypeScript types
 |-- web/                 # React/Vite frontend
 |-- watch/               # Default local import folders
-|-- docker-compose.yml   # Self-hosted runtime
+|-- docker-compose.yml   # Self-hosted runtime (app + PostgreSQL)
 |-- Dockerfile           # Production image
 `-- package.json         # Workspace scripts
 ```

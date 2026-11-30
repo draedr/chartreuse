@@ -1,5 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdir, readdir, readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
+import cron, { type ScheduledTask } from 'node-cron';
 import chokidar, { type FSWatcher } from 'chokidar';
 import type { ImportStatus, KindProgress } from '@chartreuse/shared';
 import type { AppContext } from '../context.js';
@@ -30,7 +32,8 @@ interface KindState {
 
 /**
  * Polling-based watch service (Docker bind mounts don't propagate inotify) on
- * the two import folders, plus a periodic full rescan as belt-and-braces.
+ * the two import folders, plus per-kind cron-scheduled full scans as
+ * belt-and-braces.
  *
  * Discoveries are debounced into per-kind BATCHES: when one or more new files
  * are found, the kind's watcher is PAUSED, the batch size is reported, every
@@ -42,7 +45,7 @@ export class WatchService {
     card: emptyKindState(),
     lorebook: emptyKindState(),
   };
-  private rescanTimer: NodeJS.Timeout | null = null;
+  private cronTasks: Partial<Record<ImportKind, ScheduledTask>> = {};
   private closed = false;
 
   constructor(
@@ -55,19 +58,31 @@ export class WatchService {
     for (const kind of KINDS) {
       if (!this.kinds[kind].batch.active) this.startKind(kind);
     }
-    this.rescanTimer = setInterval(
-      () => this.requestRescan(),
-      this.ctx.config.rescanIntervalSec * 1_000,
-    );
+    this.scheduleCrons();
     console.log(
-      `[watcher] watching cards: ${this.ctx.config.watchCardsDir} | lorebooks: ${this.ctx.config.watchLorebooksDir} (rescan every ${this.ctx.config.rescanIntervalSec}s)`,
+      `[watcher] watching cards: ${this.ctx.config.watchCardsDir} | lorebooks: ${this.ctx.config.watchLorebooksDir} (cron scans: cards='${this.ctx.config.scanCronCards}' lorebooks='${this.ctx.config.scanCronLorebooks}')`,
     );
+  }
+
+  /** Cron schedules for the periodic full scans, per kind. Re-armed by restart(). */
+  private scheduleCrons(): void {
+    for (const kind of KINDS) {
+      this.cronTasks[kind]?.stop();
+      const expr = kind === 'card' ? this.ctx.config.scanCronCards : this.ctx.config.scanCronLorebooks;
+      if (!cron.validate(expr)) {
+        console.error(`[watcher] invalid cron expression for ${kind}: '${expr}' — falling back to */5 * * * *`);
+      }
+      const safeExpr = cron.validate(expr) ? expr : '*/5 * * * *';
+      this.cronTasks[kind] = cron.schedule(safeExpr, () => this.requestRescan([kind]), {
+        name: `scan-${kind}`,
+      });
+    }
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    if (this.rescanTimer) clearInterval(this.rescanTimer);
-    this.rescanTimer = null;
+    for (const task of Object.values(this.cronTasks)) task?.stop();
+    this.cronTasks = {};
     for (const kind of KINDS) {
       const st = this.kinds[kind];
       if (st.flushTimer) clearTimeout(st.flushTimer);
@@ -76,7 +91,7 @@ export class WatchService {
     }
   }
 
-  /** Applies changed settings live: re-watch the (possibly new) folders. */
+  /** Applies changed settings live: re-watch the (possibly new) folders + re-arm crons. */
   async restart(): Promise<void> {
     await this.close();
     this.start();
@@ -96,20 +111,29 @@ export class WatchService {
     return { card: progress('card'), lorebook: progress('lorebook') };
   }
 
-  /** Sweeps both folders for new files + reconciles deletions. */
-  requestRescan(): void {
-    for (const kind of KINDS) {
-      for (const file of walk(this.dirFor(kind), MAX_DEPTH)) {
-        this.discovered(file, kind);
-      }
+  /** Sweeps one or both folders for new files + reconciles deletions. */
+  requestRescan(kinds: ImportKind[] = KINDS): void {
+    for (const kind of kinds) {
+      void this.scanFolder(kind);
     }
-    void this.queue.enqueue(() => {
-      const rows = this.ctx.db
-        .prepare("SELECT path, kind FROM import_files WHERE status != 'deleted'")
-        .all() as { path: string; kind: ImportKind }[];
+  }
+
+  private async scanFolder(kind: ImportKind): Promise<void> {
+    for await (const file of walk(this.dirFor(kind), MAX_DEPTH)) {
+      this.discovered(file, kind);
+    }
+    await this.reconcileDeletions(kind);
+  }
+
+  /** Marks import_files rows for files that vanished from the kind's folder. */
+  private async reconcileDeletions(kind: ImportKind): Promise<void> {
+    await this.queue.enqueue(async () => {
+      const rows = await this.ctx.repo.listActiveImportFiles();
       for (const row of rows) {
-        if (isUnder(row.path, this.dirFor(row.kind)) && !existsSync(row.path)) {
-          markFileRemoved(this.ctx.repo, row.path, row.kind);
+        if (row.kind !== kind) continue;
+        if (!isUnder(row.path, this.dirFor(kind))) continue;
+        if (!existsSync(row.path)) {
+          await markFileRemoved(this.ctx.repo, row.path, kind);
         }
       }
     });
@@ -119,9 +143,12 @@ export class WatchService {
   enqueueSingle(filePath: string, kind: ImportKind, force = false): void {
     void this.queue
       .enqueue(() =>
-        importFile({ repo: this.ctx.repo, storage: this.ctx.storage }, filePath, kind, {
-          force,
-        }),
+        importFile(
+          { repo: this.ctx.repo, storage: this.ctx.storage },
+          filePath,
+          kind,
+          { force },
+        ),
       )
       .then((res) => console.log(`[import] ${res.outcome}: ${filePath}`))
       .catch((err) => console.error(`[import] failed for ${filePath}:`, err));
@@ -136,24 +163,26 @@ export class WatchService {
   private startKind(kind: ImportKind): void {
     if (this.closed || this.kinds[kind].watcher) return;
     const dir = this.dirFor(kind);
-    mkdirSync(dir, { recursive: true });
-    const watcher = chokidar.watch(dir, {
-      usePolling: true,
-      interval: 2_000,
-      binaryInterval: 3_000,
-      awaitWriteFinish: { stabilityThreshold: 1_500, pollInterval: 300 },
-      ignoreInitial: false, // initial 'add' events double as the startup/resume scan
-      depth: MAX_DEPTH,
+    void mkdir(dir, { recursive: true }).then(() => {
+      if (this.closed || this.kinds[kind].watcher) return;
+      const watcher = chokidar.watch(dir, {
+        usePolling: true,
+        interval: 2_000,
+        binaryInterval: 3_000,
+        awaitWriteFinish: { stabilityThreshold: 1_500, pollInterval: 300 },
+        ignoreInitial: false, // initial 'add' events double as the startup/resume scan
+        depth: MAX_DEPTH,
+      });
+      watcher
+        .on('add', (p) => this.discovered(p, kind))
+        .on('change', (p) => this.discovered(p, kind))
+        .on('unlink', (p) => {
+          if (!isCandidate(p, kind)) return;
+          void this.queue.enqueue(() => markFileRemoved(this.ctx.repo, p, kind));
+        })
+        .on('error', (err) => console.error(`[watcher:${kind}]`, err));
+      this.kinds[kind].watcher = watcher;
     });
-    watcher
-      .on('add', (p) => this.discovered(p, kind))
-      .on('change', (p) => this.discovered(p, kind))
-      .on('unlink', (p) => {
-        if (!isCandidate(p, kind)) return;
-        void this.queue.enqueue(() => markFileRemoved(this.ctx.repo, p, kind));
-      })
-      .on('error', (err) => console.error(`[watcher:${kind}]`, err));
-    this.kinds[kind].watcher = watcher;
   }
 
   private async stopKind(kind: ImportKind): Promise<void> {
@@ -168,18 +197,23 @@ export class WatchService {
     const st = this.kinds[kind];
     if (st.pending.has(filePath)) return;
     // Pre-filter unchanged files so watcher resumes (which re-emit 'add' for
-    // everything) don't form pointless batches.
-    if (!this.wouldImport(filePath)) return;
-    st.pending.add(filePath);
-    this.scheduleFlush(kind);
+    // everything) don't form pointless batches. Async on purpose: cheap
+    // hash pre-check, then add to pending if it changed.
+    void this.wouldImport(filePath).then((would) => {
+      if (!would) return;
+      const st = this.kinds[kind];
+      if (st.pending.has(filePath) || st.batch.active) return;
+      st.pending.add(filePath);
+      this.scheduleFlush(kind);
+    });
   }
 
   /** Cheap pre-check mirroring importFile's skip rule (authoritative check
    *  still happens inside the queue). */
-  private wouldImport(filePath: string): boolean {
+  private async wouldImport(filePath: string): Promise<boolean> {
     try {
-      const fileHash = sha256(readFileSync(filePath));
-      const prior = this.ctx.repo.getImportFile(filePath);
+      const fileHash = sha256(await readFile(filePath));
+      const prior = await this.ctx.repo.getImportFile(filePath);
       return !(prior && prior.file_hash === fileHash);
     } catch {
       return false; // unreadable/vanished — let the next event try again
@@ -204,9 +238,12 @@ export class WatchService {
     for (const p of paths) {
       void this.queue
         .enqueue(() =>
-          importFile({ repo: this.ctx.repo, storage: this.ctx.storage }, p, kind, {
-            youngFileGraceMs: YOUNG_FILE_GRACE_MS,
-          }),
+          importFile(
+            { repo: this.ctx.repo, storage: this.ctx.storage },
+            p,
+            kind,
+            { youngFileGraceMs: YOUNG_FILE_GRACE_MS },
+          ),
         )
         .then((res) => {
           if (res.outcome === 'retry') {
@@ -245,11 +282,11 @@ function emptyKindState(): KindState {
   };
 }
 
-function* walk(dir: string, depth: number): Generator<string> {
+async function* walk(dir: string, depth: number): AsyncGenerator<string> {
   if (depth < 0 || !existsSync(dir)) return;
   let entries;
   try {
-    entries = readdirSync(dir, { withFileTypes: true });
+    entries = await readdir(dir, { withFileTypes: true });
   } catch {
     return;
   }

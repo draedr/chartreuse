@@ -45,21 +45,21 @@ export function toCharacterDetail(
     creator: row.creator,
     tags,
     spec: row.spec as Spec,
-    specVersion: row.spec_version,
+    specVersion: row.spec_version ?? row.specVersion,
     hasAvatar: !!row.has_avatar,
     hasLorebook: lorebooks.length > 0,
-    textLength: row.text_length ?? 0,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    textLength: row.text_length ?? row.textLength ?? 0,
+    createdAt: row.created_at ?? row.createdAt,
+    updatedAt: row.updated_at ?? row.updatedAt,
     description: row.description,
     personality: row.personality,
     scenario: row.scenario,
-    firstMes: row.first_mes,
-    mesExample: row.mes_example,
-    creatorNotes: row.creator_notes,
-    systemPrompt: row.system_prompt,
-    postHistoryInstructions: row.post_history_instructions,
-    characterVersion: row.character_version,
+    firstMes: row.first_mes ?? row.firstMes,
+    mesExample: row.mes_example ?? row.mesExample,
+    creatorNotes: row.creator_notes ?? row.creatorNotes,
+    systemPrompt: row.system_prompt ?? row.systemPrompt,
+    postHistoryInstructions: row.post_history_instructions ?? row.postHistoryInstructions,
+    characterVersion: row.character_version ?? row.characterVersion,
     alternateGreetings: greetings,
     lorebooks: lorebooks.map((lb) => ({
       id: lb.id,
@@ -68,93 +68,109 @@ export function toCharacterDetail(
       entryCount: lb.entry_count,
     })),
     personas: personas.map(toCharacterPersonaRef),
-    extensions: safeParse(row.extensions_json),
-    originalFilename: row.original_filename,
-    originalExt: row.original_ext,
+    extensions: safeParse(row.extensions_json ?? row.extensionsJson),
+    originalFilename: row.original_filename ?? row.originalFilename,
+    originalExt: row.original_ext ?? row.originalExt,
   };
 }
 
 export function toLorebookSummary(row: Row): LorebookSummary {
+  const characterId = row.character_id ?? row.characterId;
   const summary: LorebookSummary = {
     id: row.id,
     name: row.name,
     origin: row.origin,
     character:
-      row.character_id != null
-        ? { id: row.character_id, name: row.character_name ?? '' }
+      characterId != null
+        ? { id: characterId, name: row.character_name ?? row.characterName ?? '' }
         : null,
-    entryCount: row.entry_count ?? 0,
-    textLength: row.text_length ?? 0,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    entryCount: row.entry_count ?? row.entryCount ?? 0,
+    textLength: row.text_length ?? row.textLength ?? 0,
+    createdAt: row.created_at ?? row.createdAt,
+    updatedAt: row.updated_at ?? row.updatedAt,
   };
   if (typeof row.snip === 'string' && row.snip.length > 0) summary.snippet = row.snip;
   return summary;
 }
 
 export function toLorebookEntry(row: Row): LorebookEntry {
+  const caseSensitive = row.case_sensitive ?? row.caseSensitive ?? null;
   return {
     id: row.id,
-    positionIdx: row.position_idx,
-    sourceUid: row.source_uid,
-    keys: safeParseArray(row.keys_json),
-    secondaryKeys: safeParseArray(row.secondary_keys_json),
+    positionIdx: row.position_idx ?? row.positionIdx,
+    sourceUid: row.source_uid ?? row.sourceUid,
+    keys: safeParseArray(row.keys_json ?? row.keysJson),
+    secondaryKeys: safeParseArray(row.secondary_keys_json ?? row.secondaryKeysJson),
     content: row.content,
     comment: row.comment,
     enabled: !!row.enabled,
     constant: !!row.constant,
     selective: !!row.selective,
-    insertionOrder: row.insertion_order,
-    insertPosition: row.insert_position,
-    caseSensitive: row.case_sensitive === null ? null : !!row.case_sensitive,
+    insertionOrder: row.insertion_order ?? row.insertionOrder,
+    insertPosition: row.insert_position ?? row.insertPosition,
+    caseSensitive: caseSensitive === null ? null : !!caseSensitive,
     priority: row.priority,
     probability: row.probability,
   };
 }
 
 export function toLorebookDetail(row: Row, entries: Row[]): LorebookDetail {
+  const characterId = row.character_id ?? row.characterId;
   return {
     id: row.id,
     name: row.name,
     origin: row.origin,
     character:
-      row.character_id != null
-        ? { id: row.character_id, name: row.character_name ?? '' }
+      characterId != null
+        ? { id: characterId, name: row.character_name ?? row.characterName ?? '' }
         : null,
     entryCount: entries.length,
     textLength: entries.reduce((n, e) => n + String(e.content ?? '').length, 0),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: row.created_at ?? row.createdAt,
+    updatedAt: row.updated_at ?? row.updatedAt,
     description: row.description,
-    scanDepth: row.scan_depth,
-    tokenBudget: row.token_budget,
-    recursiveScanning: row.recursive_scanning === null ? null : !!row.recursive_scanning,
+    scanDepth: row.scan_depth ?? row.scanDepth,
+    tokenBudget: row.token_budget ?? row.tokenBudget,
+    recursiveScanning:
+      (row.recursive_scanning ?? row.recursiveScanning ?? null) === null
+        ? null
+        : !!(row.recursive_scanning ?? row.recursiveScanning),
     entries: entries.map(toLorebookEntry),
-    extensions: safeParse(row.extensions_json),
+    extensions: safeParse(row.extensions_json ?? row.extensionsJson),
   };
 }
 
 // ---------- chats ----------
 
+/** Normalizes a Drizzle camelCase chats row (or snake_case row) to wire shape. */
 export function toChatSummary(row: Row): ChatSummary {
+  const characterId = row.character_id ?? row.characterId;
+  const originalFilename = row.original_filename ?? row.originalFilename;
+  const userName = row.user_name ?? row.userName ?? '';
+  const characterName = row.character_name ?? row.characterName ?? '';
+  const createDate = row.create_date ?? row.createDate ?? '';
+  const messageCount = row.message_count ?? row.messageCount ?? 0;
+  const fileSize = row.file_size ?? row.fileSize ?? 0;
   return {
     id: row.id,
-    characterId: row.character_id,
-    originalFilename: row.original_filename,
-    userName: row.user_name ?? '',
-    characterName: row.character_name ?? '',
-    createDate: row.create_date ?? '',
-    messageCount: row.message_count ?? 0,
-    fileSize: row.file_size ?? 0,
-    createdAt: row.created_at,
+    characterId,
+    originalFilename,
+    userName,
+    characterName,
+    createDate,
+    messageCount,
+    fileSize,
+    createdAt: row.created_at ?? row.createdAt,
   };
 }
 
 // ---------- personas ----------
 
 function rowGroup(row: Row): { id: number; name: string; color: string } | null {
-  return row.group_id != null && row.group_name != null
-    ? { id: row.group_id, name: row.group_name, color: row.group_color }
+  const groupId = row.group_id ?? row.groupId;
+  const groupName = row.group_name ?? row.groupName;
+  return groupId != null && groupName != null
+    ? { id: groupId, name: groupName, color: row.group_color ?? row.groupColor }
     : null;
 }
 
@@ -169,8 +185,8 @@ export function toPersonaSummary(row: Row): PersonaSummary {
     characterCount: row.character_count ?? 0,
     descriptionSnippet:
       description.length > 200 ? `${description.slice(0, 200)}…` : description,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: row.created_at ?? row.createdAt,
+    updatedAt: row.updated_at ?? row.updatedAt,
   };
 }
 

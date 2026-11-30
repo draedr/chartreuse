@@ -1,7 +1,7 @@
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { readFile, writeFile, copyFile, mkdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 
-/** Managed data directory: db + content-addressed originals + avatars + quarantine. */
+/** Managed data directory: content-addressed originals + avatars + chats + quarantine. */
 export class Storage {
   readonly dataDir: string;
   readonly originalsDir: string;
@@ -9,25 +9,36 @@ export class Storage {
   readonly quarantineDir: string;
   readonly chatsDir: string;
 
+  private ready: Promise<void>;
+
   constructor(dataDir: string) {
     this.dataDir = dataDir;
     this.originalsDir = path.join(dataDir, 'originals');
     this.avatarsDir = path.join(dataDir, 'avatars');
     this.quarantineDir = path.join(dataDir, 'quarantine');
     this.chatsDir = path.join(dataDir, 'chats');
-    for (const dir of [this.originalsDir, this.avatarsDir, this.quarantineDir, this.chatsDir]) {
-      mkdirSync(dir, { recursive: true });
-    }
+    this.ready = Promise.all(
+      [this.originalsDir, this.avatarsDir, this.quarantineDir, this.chatsDir].map((dir) =>
+        mkdir(dir, { recursive: true }),
+      ),
+    ).then(() => undefined);
   }
 
-  get dbPath(): string {
-    return path.join(this.dataDir, 'chartreuse.db');
+  /** Resolves once the directory layout exists. */
+  ready_(): Promise<void> {
+    return this.ready;
   }
 
   /** Stores original bytes content-addressed; idempotent. Returns the path. */
-  storeOriginal(fileHash: string, ext: 'png' | 'json', bytes: Buffer): string {
-    const dest = path.join(this.originalsDir, `${fileHash}.${ext}`);
-    if (!existsSync(dest)) writeFileSync(dest, bytes);
+  async storeOriginal(fileHash: string, ext: 'png' | 'json', bytes: Buffer): Promise<string> {
+    const dest = this.originalPath(fileHash, ext);
+    await this.ready;
+    try {
+      await writeFile(dest, bytes, { flag: 'wx' });
+    } catch (err) {
+      // Already exists — fine for content-addressed storage.
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    }
     return dest;
   }
 
@@ -36,9 +47,10 @@ export class Storage {
   }
 
   /** The character's card PNG doubles as its avatar. */
-  storeAvatar(characterId: number, pngBytes: Buffer): string {
+  async storeAvatar(characterId: number, pngBytes: Buffer): Promise<string> {
     const dest = this.avatarPath(characterId);
-    writeFileSync(dest, pngBytes);
+    await this.ready;
+    await writeFile(dest, pngBytes);
     return dest;
   }
 
@@ -46,8 +58,8 @@ export class Storage {
     return path.join(this.avatarsDir, `${characterId}.png`);
   }
 
-  removeAvatar(characterId: number): void {
-    rmSync(this.avatarPath(characterId), { force: true });
+  async removeAvatar(characterId: number): Promise<void> {
+    await rm(this.avatarPath(characterId), { force: true });
   }
 
   /** Persona avatars share the dir; prefix avoids character-id collisions. */
@@ -55,14 +67,15 @@ export class Storage {
     return path.join(this.avatarsDir, `persona-${personaId}.png`);
   }
 
-  storePersonaAvatar(personaId: number, pngBytes: Buffer): string {
+  async storePersonaAvatar(personaId: number, pngBytes: Buffer): Promise<string> {
     const dest = this.personaAvatarPath(personaId);
-    writeFileSync(dest, pngBytes);
+    await this.ready;
+    await writeFile(dest, pngBytes);
     return dest;
   }
 
-  removePersonaAvatar(personaId: number): void {
-    rmSync(this.personaAvatarPath(personaId), { force: true });
+  async removePersonaAvatar(personaId: number): Promise<void> {
+    await rm(this.personaAvatarPath(personaId), { force: true });
   }
 
   /** Stored .jsonl path for an uploaded chat backup. */
@@ -70,24 +83,26 @@ export class Storage {
     return path.join(this.chatsDir, `${chatId}.jsonl`);
   }
 
-  storeChat(chatId: number, bytes: Buffer): string {
+  async storeChat(chatId: number, bytes: Buffer): Promise<string> {
     const dest = this.chatPath(chatId);
-    writeFileSync(dest, bytes);
+    await this.ready;
+    await writeFile(dest, bytes);
     return dest;
   }
 
-  removeChat(chatId: number): void {
-    rmSync(this.chatPath(chatId), { force: true });
+  async removeChat(chatId: number): Promise<void> {
+    await rm(this.chatPath(chatId), { force: true });
   }
 
   /** Copies a malformed file into quarantine; returns the quarantine path. */
-  quarantine(sourcePath: string): string {
+  async quarantine(sourcePath: string): Promise<string> {
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     const dest = path.join(
       this.quarantineDir,
       `${ts}_${path.basename(sourcePath)}`,
     );
-    copyFileSync(sourcePath, dest);
+    await this.ready;
+    await copyFile(sourcePath, dest);
     return dest;
   }
 }

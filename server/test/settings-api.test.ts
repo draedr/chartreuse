@@ -5,11 +5,11 @@ import type { Hono } from 'hono';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/api/app.js';
 import { applyStoredSettings, loadEnvConfig } from '../src/config.js';
-import { openDb, type Db } from '../src/db/connection.js';
-import { migrate } from '../src/db/migrate.js';
+import type { Db } from '../src/db/connection.js';
 import { Storage } from '../src/files/storage.js';
 import { Repository } from '../src/importer/repository.js';
 import type { AppContext } from '../src/context.js';
+import { createTestDb, stopPostgres } from './helpers.js';
 
 let tmp: string;
 let db: Db;
@@ -24,18 +24,29 @@ const putSettings = (body: unknown) =>
     body: JSON.stringify(body),
   });
 
-beforeAll(() => {
+beforeAll(async () => {
   tmp = mkdtempSync(path.join(tmpdir(), 'chartreuse-settings-'));
   const storage = new Storage(path.join(tmp, 'data'));
-  db = openDb(storage.dbPath);
-  migrate(db);
-  const config = applyStoredSettings(db, { ...loadEnvConfig({}), dataDir: storage.dataDir });
+  db = await createTestDb();
+  const envConfig = {
+    ...loadEnvConfig({
+      PORT: '3000',
+      DATABASE_URL: 'postgres://test:test@localhost:5432/test',
+      DATA_DIR: path.join(tmp, 'data'),
+      WATCH_CARDS_DIR: path.join(tmp, 'watch/cards'),
+      WATCH_LOREBOOKS_DIR: path.join(tmp, 'watch/lorebooks'),
+      RENDER_HTML: 'false',
+    }),
+    dataDir: storage.dataDir,
+  };
+  const config = await applyStoredSettings(db, envConfig);
   app = buildApp({ db, storage, repo: new Repository(db), config });
 });
 
-afterAll(() => {
-  db.close();
+afterAll(async () => {
+  await db.close();
   rmSync(tmp, { recursive: true, force: true });
+  await stopPostgres();
 });
 
 describe('renderHtml setting', () => {
@@ -48,11 +59,27 @@ describe('renderHtml setting', () => {
     expect((await json(await app.request('/api/settings'))).renderHtml).toBe(true);
 
     // Re-derive config from the persisted settings table (simulates a reboot).
-    const reloaded = applyStoredSettings(db, { ...loadEnvConfig({}), dataDir: tmp });
+    const reloaded = await applyStoredSettings(db, {
+      ...loadEnvConfig({
+        PORT: '3000',
+        DATABASE_URL: 'postgres://test:test@localhost:5432/test',
+        DATA_DIR: path.join(tmp, 'data'),
+        WATCH_CARDS_DIR: path.join(tmp, 'watch/cards'),
+        WATCH_LOREBOOKS_DIR: path.join(tmp, 'watch/lorebooks'),
+        RENDER_HTML: 'false',
+      }),
+      dataDir: tmp,
+    });
     expect(reloaded.renderHtml).toBe(true);
   });
 
   it('rejects a non-boolean value', async () => {
     expect((await putSettings({ renderHtml: 'yes' })).status).toBe(400);
+  });
+
+  it('accepts cron schedules for folder scans', async () => {
+    const res = await json(await putSettings({ scanCronCards: '*/10 * * * *' }));
+    expect(res.scanCronCards).toBe('*/10 * * * *');
+    expect((await putSettings({ scanCronCards: 'not a cron' })).status).toBe(400);
   });
 });

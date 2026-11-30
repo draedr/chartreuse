@@ -7,3 +7,6 @@ watch/
 *.db-shm
 .env
 coverage/
+
+# local postgres data (dev) 
+pgdata/

@@ -1,17 +1,16 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Hono } from 'hono';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { sql } from 'drizzle-orm';
 import { buildApp } from '../src/api/app.js';
-import { loadEnvConfig } from '../src/config.js';
-import { openDb, type Db } from '../src/db/connection.js';
-import { migrate } from '../src/db/migrate.js';
+import type { Db } from '../src/db/connection.js';
 import { Storage } from '../src/files/storage.js';
 import { importFile } from '../src/importer/importFile.js';
 import { Repository } from '../src/importer/repository.js';
 import type { AppContext } from '../src/context.js';
-import { fixturePath, readFixture } from './helpers.js';
+import { createTestDb, fixturePath, readFixture, stopPostgres } from './helpers.js';
 
 let tmp: string;
 let db: Db;
@@ -19,32 +18,45 @@ let app: Hono;
 
 const json = async (res: Response) => (await res.json()) as any; // eslint-disable-line
 
-beforeAll(() => {
+beforeAll(async () => {
   tmp = mkdtempSync(path.join(tmpdir(), 'chartreuse-api-'));
   const storage = new Storage(path.join(tmp, 'data'));
-  db = openDb(storage.dbPath);
-  migrate(db);
+  db = await createTestDb();
   const repo = new Repository(db);
   const ctx: AppContext = {
     db,
     storage,
     repo,
-    config: { ...loadEnvConfig({}), dataDir: storage.dataDir },
+    config: {
+      port: 3000,
+      databaseUrl: 'postgres://test:test@localhost:5432/test',
+      dataDir: storage.dataDir,
+      watchCardsDir: path.join(tmp, 'watch/cards'),
+      watchLorebooksDir: path.join(tmp, 'watch/lorebooks'),
+      scanCronCards: '*/5 * * * *',
+      scanCronLorebooks: '*/5 * * * *',
+      renderHtml: false,
+    },
   };
   app = buildApp(ctx);
 
   const deps = { repo, storage };
-  expect(importFile(deps, fixturePath('v2_card.png'), 'card').outcome).toBe('imported');
-  expect(importFile(deps, fixturePath('v1_bare.json'), 'card').outcome).toBe('imported');
-  expect(importFile(deps, fixturePath('worldinfo_standalone.json'), 'lorebook').outcome).toBe(
-    'imported',
-  );
+  expect((await importFile(deps, fixturePath('v2_card.png'), 'card')).outcome).toBe('imported');
+  expect((await importFile(deps, fixturePath('v1_bare.json'), 'card')).outcome).toBe('imported');
+  expect(
+    (await importFile(deps, fixturePath('worldinfo_standalone.json'), 'lorebook')).outcome,
+  ).toBe('imported');
 });
 
-afterAll(() => {
-  db.close();
+afterAll(async () => {
+  await db.close();
   rmSync(tmp, { recursive: true, force: true });
+  await stopPostgres();
 });
+
+async function exec(query: ReturnType<typeof sql>) {
+  return db.db.execute<Record<string, unknown>>(query);
+}
 
 describe('characters API', () => {
   it('lists with tags filter (AND semantics)', async () => {
@@ -69,15 +81,21 @@ describe('characters API', () => {
       ['tripod', 'alternate_greetings'],
     ];
     for (const [term] of cases) {
-      const res = await json(await app.request(`/api/characters?q=${encodeURIComponent(term)}`));
+      const res = await json(
+        await app.request(`/api/characters?q=${encodeURIComponent(term)}`),
+      );
       expect(res.total, `term: ${term}`).toBeGreaterThanOrEqual(1);
     }
   });
 
   it('respects field scoping', async () => {
-    const scoped = await json(await app.request('/api/characters?q=mapmaker&fields=first_mes'));
+    const scoped = await json(
+      await app.request('/api/characters?q=mapmaker&fields=first_mes'),
+    );
     expect(scoped.total).toBe(0);
-    const right = await json(await app.request('/api/characters?q=mapmaker&fields=description'));
+    const right = await json(
+      await app.request('/api/characters?q=mapmaker&fields=description'),
+    );
     expect(right.total).toBe(1);
   });
 
@@ -107,9 +125,7 @@ describe('characters API', () => {
     expect([...lengths].sort((a, b) => b - a)).toEqual(lengths);
 
     const longest = Math.max(...lengths);
-    const onlyLong = await json(
-      await app.request(`/api/characters?min_length=${longest}`),
-    );
+    const onlyLong = await json(await app.request(`/api/characters?min_length=${longest}`));
     expect(onlyLong.total).toBe(1);
     const onlyShort = await json(
       await app.request(`/api/characters?max_length=${longest - 1}`),
@@ -152,21 +168,21 @@ describe('characters API', () => {
     const res = await app.request(`/api/characters/${list.items[0].id}/export`);
     expect(res.status).toBe(200);
     const exported = Buffer.from(await res.arrayBuffer());
-    expect(exported.equals(readFixture('v2_card.png'))).toBe(true);
+    expect(exported.equals(await readFixture('v2_card.png'))).toBe(true);
   });
 
   it('export handles a non-ASCII filename (Content-Disposition is Latin-1 safe)', async () => {
     const list = await json(await app.request('/api/characters?q=Mira'));
     const id = list.items[0].id as number;
     // A surrogate-pair char (like the one that crashed undici's header setter).
-    db.prepare('UPDATE characters SET original_filename = ? WHERE id = ?').run('𝓒ard 🎴.png', id);
+    await exec(sql`update characters set original_filename = ${'𝓒ard 🎴.png'} where id = ${id}`);
 
     const res = await app.request(`/api/characters/${id}/export`);
     expect(res.status).toBe(200);
     const cd = res.headers.get('content-disposition') ?? '';
     expect(cd).toContain("filename*=UTF-8''");
     expect(cd).toContain(encodeURIComponent('𝓒ard 🎴.png'));
-    // The quoted fallback is ASCII-only (no code points > 255).
+    // The quoted fallback is ASCII-only (no code points > 0x7e).
     const quoted = /filename="([^"]*)"/.exec(cd)?.[1] ?? '';
     expect([...quoted].every((ch) => ch.charCodeAt(0) <= 0x7e)).toBe(true);
   });
@@ -201,7 +217,7 @@ describe('lorebooks API', () => {
     const standalone = await json(await app.request('/api/lorebooks?origin=standalone'));
     const res = await app.request(`/api/lorebooks/${standalone.items[0].id}/export`);
     const exported = Buffer.from(await res.arrayBuffer());
-    expect(exported.equals(readFixture('worldinfo_standalone.json'))).toBe(true);
+    expect(exported.equals(await readFixture('worldinfo_standalone.json'))).toBe(true);
 
     const embedded = await json(await app.request('/api/lorebooks?origin=embedded'));
     const del = await app.request(`/api/lorebooks/${embedded.items[0].id}`, {
@@ -240,7 +256,7 @@ describe('lorebook fulltext search', () => {
   it('matches entry content with snippets', async () => {
     const res = await json(await app.request('/api/lorebooks?q=windstone'));
     expect(res.total).toBe(1);
-    expect(res.items[0].snippet).toContain('windstone');
+    expect(res.items[0].snippet.toLowerCase()).toContain('windstone');
     const chars = await json(await app.request('/api/characters?q=windstone'));
     expect(chars.total).toBe(0); // lorebook content is not indexed on characters
   });
@@ -255,7 +271,9 @@ describe('FTS consistency after delete', () => {
   it('deleting a character removes it and its embedded book from search', async () => {
     const list = await json(await app.request('/api/characters?q=Mira'));
     const id = list.items[0].id;
-    expect((await app.request(`/api/characters/${id}`, { method: 'DELETE' })).status).toBe(200);
+    expect((await app.request(`/api/characters/${id}`, { method: 'DELETE' })).status).toBe(
+      200,
+    );
     const after = await json(await app.request('/api/characters?q=Mira'));
     expect(after.total).toBe(0);
     const lb = await json(await app.request('/api/lorebooks?q=windstone'));
