@@ -24,7 +24,7 @@ function highlightMarkdown(text: string): ReactNode[] {
       push(line.slice(last, m.index), '');
       if (m[1] !== undefined) {
         // `code`
-        push(m[0], 'text-purple-700 dark:text-purple-400');
+        push(m[0], 'text-tertiary');
       } else if (m[3] !== undefined) {
         // **bold**
         push(m[3], 'text-ink-muted');
@@ -38,9 +38,9 @@ function highlightMarkdown(text: string): ReactNode[] {
       } else {
         // [text](url)
         push(m[7]!, 'text-ink-muted');
-        push(m[8]!, 'text-sky-700 dark:text-sky-400');
+        push(m[8]!, 'text-accent');
         push(m[9]!, 'text-ink-muted');
-        push(m[10]!, 'text-emerald-700 dark:text-emerald-400 underline');
+        push(m[10]!, 'text-secondary underline');
         push(m[11]!, 'text-ink-muted');
       }
       last = m.index + m[0].length;
@@ -53,10 +53,10 @@ function highlightMarkdown(text: string): ReactNode[] {
   lines.forEach((line, idx) => {
     const fence = /^\s*(```|~~~)/.test(line);
     if (fence) {
-      push(line, 'text-purple-700 dark:text-purple-400');
+      push(line, 'text-tertiary');
       inFence = !inFence;
     } else if (inFence) {
-      push(line, 'text-purple-700/80 dark:text-purple-400/80');
+      push(line, 'text-tertiary/80');
     } else {
       const heading = line.match(/^(#{1,6})(\s+)(.*)$/);
       const quote = line.match(/^(\s*>+\s?)(.*)$/);
@@ -66,7 +66,7 @@ function highlightMarkdown(text: string): ReactNode[] {
         push(heading[2]!, '');
         push(heading[3]!, 'font-bold text-accent-deep');
       } else if (quote) {
-        push(quote[1]!, 'text-emerald-700 dark:text-emerald-400');
+        push(quote[1]!, 'text-secondary');
         pushInline(quote[2]!);
       } else if (list) {
         push(list[1]!, 'text-accent-deep');
@@ -99,6 +99,7 @@ export function MarkdownEditor({
   return (
     <div className="space-y-2">
       <Segmented
+        label="Editor mode"
         options={[
           { value: 'write', label: 'Write' },
           { value: 'preview', label: 'Preview' },
@@ -107,7 +108,7 @@ export function MarkdownEditor({
         onChange={setTab}
       />
       {tab === 'write' ? (
-        <div className="relative h-[28rem] overflow-hidden rounded-xl border border-line bg-surface focus-within:border-accent">
+        <div className="relative h-[28rem] overflow-hidden rounded-[var(--radius-xl-m3)] bg-surface ring-1 ring-inset ring-line transition-shadow focus-within:ring-2 focus-within:ring-accent">
           <pre
             ref={preRef}
             aria-hidden
@@ -128,7 +129,7 @@ export function MarkdownEditor({
           />
         </div>
       ) : (
-        <div className="markdown-preview h-[28rem] overflow-y-auto rounded-xl border border-line bg-surface p-4 text-sm">
+        <div className="markdown-preview h-[28rem] overflow-y-auto rounded-[var(--radius-xl-m3)] bg-surface p-4 text-sm">
           {value.trim() ? (
             <ReactMarkdown>{value}</ReactMarkdown>
           ) : (

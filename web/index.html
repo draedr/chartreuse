@@ -5,14 +5,45 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Chartreuse — Character Library</title>
     <script>
-      // Apply theme before paint to avoid a flash.
-      const stored = localStorage.getItem('chartreuse-theme');
-      const dark = stored ? stored === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
-      if (dark) document.documentElement.classList.add('dark');
+      // Apply the stored M3 theme before paint to avoid a flash. Mirrors
+      // src/theme/themeStore.ts (keep the key + defaults in sync).
+      (function () {
+        var prefs = { seed: '#d97757', scheme: 'auto', variant: 'tonal-spot', contrast: 'standard' };
+        try {
+          var raw = localStorage.getItem('chartreuse-theme');
+          if (raw === 'light' || raw === 'dark') prefs.scheme = raw; // legacy value
+          else if (raw) Object.assign(prefs, JSON.parse(raw));
+        } catch (e) {}
+        var dark =
+          prefs.scheme === 'dark' ||
+          (prefs.scheme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+        var root = document.documentElement;
+        if (dark) root.classList.add('dark');
+        root.style.colorScheme = dark ? 'dark' : 'light';
+        root.style.backgroundColor = dark ? '#151311' : '#fff8f6';
+        window.__chartreuseTheme = prefs;
+      })();
     </script>
+    <style>
+      /* Hide the app until the theme element is upgraded (custom elements load async). */
+      m3e-theme:not(:defined) { visibility: hidden; }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <!-- Direct child of <body>: m3e-theme then applies its tokens document-wide
+         (body background, scrollbars, and overlays appended to <body>). -->
+    <m3e-theme id="app-theme" motion="expressive">
+      <div id="root"></div>
+    </m3e-theme>
+    <script>
+      (function () {
+        var p = window.__chartreuseTheme, el = document.getElementById('app-theme');
+        el.setAttribute('color', p.seed);
+        el.setAttribute('scheme', p.scheme);
+        el.setAttribute('variant', p.variant);
+        el.setAttribute('contrast', p.contrast);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

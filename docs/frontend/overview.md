@@ -1,8 +1,10 @@
 # Frontend — Overview
 
 Package `@chartreuse/web` (`web/`). A React 18 single-page application built
-with Vite 6, styled with Tailwind CSS 4, using TanStack Query for server state
-and React Router 6 for routing. It talks only to the backend's `/api` routes.
+with Vite 6. The UI uses Material 3 Expressive web components from
+[m3e](https://github.com/matraic/m3e) (`@m3e/web` + `@m3e/react`), with
+Tailwind CSS 4 for layout. TanStack Query holds server state and React
+Router 6 handles routing. It talks only to the backend's `/api` routes.
 
 Related pages: [pages.md](pages.md) · [components.md](components.md) ·
 [../backend/api-reference.md](../backend/api-reference.md).
@@ -14,11 +16,13 @@ Related pages: [pages.md](pages.md) · [components.md](components.md) ·
 | Concern | Choice |
 | --- | --- |
 | Framework | React 18 (`StrictMode`), function components + hooks only |
-| Routing | `react-router-dom` 6 (`BrowserRouter`, `<Routes>`) |
+| Routing | `react-router-dom` 6 (`BrowserRouter`, `<Routes>`), pages lazy-loaded |
 | Server state | `@tanstack/react-query` 5 (`staleTime: 10s`, `retry: 1` defaults) |
-| Styling | Tailwind CSS 4 via `@tailwindcss/vite`; tokens in `src/theme.css` (`@theme`) |
+| Components | `@m3e/web` / `@m3e/react` 2.13.8 (Lit web components, pinned exactly), wrapped in `components/m3.tsx` |
+| Icons | `@m3e/icons` 1.0.24 — self-hosted outlined Material Symbols SVGs, registered per icon in `components/icons.ts` |
+| Styling | Tailwind CSS 4 via `@tailwindcss/vite`; the Tailwind tokens in `src/theme.css` map onto the M3 `--md-sys-*` roles |
 | Markdown | `react-markdown` 10; `rehype-raw` only when HTML rendering is enabled |
-| Fonts | `@fontsource-variable/lora`, `/inter`, `/jetbrains-mono` (bundled, no CDN) |
+| Fonts | `@fontsource-variable/roboto-flex` (UI + headings), `/jetbrains-mono` (code) — bundled, no CDN |
 | Types | `@chartreuse/shared` for every API payload |
 | Build | `tsc -p tsconfig.json && vite build` → `web/dist` |
 | Dev | `npm run dev:web` → Vite on `:5173`, proxy `/api` → `API_PROXY` (default `http://localhost:3000`) |
@@ -27,28 +31,36 @@ Related pages: [pages.md](pages.md) · [components.md](components.md) ·
 No global state library: server data lives in the Query cache, view state in
 the URL, and per-browser preferences in `localStorage`.
 
+m3e is imported per module (`@m3e/react/button`, …), never via the `/all`
+bundles, so only the components in use are shipped.
+
 ---
 
 ## 2. File layout
 
 ```text
 web/
-├── index.html            mounts #root; inline script applies the dark class before paint
+├── index.html            <m3e-theme id="app-theme"> wrapping #root; inline script applies the saved theme before paint
 ├── vite.config.ts        react + tailwind plugins, /api proxy
 └── src/
-    ├── main.tsx          font + theme.css imports, QueryClientProvider, BrowserRouter
-    ├── App.tsx           sticky header (brand, nav, Import button, theme toggle) + route table
-    ├── theme.css         Tailwind import, dark variant, color/font tokens, .markdown-preview styles
+    ├── main.tsx          font + m3e theme + theme.css imports, ThemeProvider, QueryClientProvider, BrowserRouter
+    ├── App.tsx           top app bar (brand, nav, Import button, light/dark toggle) + lazy route table
+    ├── theme.css         Tailwind import, Tailwind→M3 token bridge, helper classes, .markdown-preview styles
+    ├── theme/
+    │   └── ThemeProvider.tsx   theme prefs (seed/scheme/variant/contrast), useAppTheme(), SEED_PRESETS
     ├── api/client.ts     request<T>() wrapper, `api` method object, URL helper functions
     ├── components/
-    │   ├── ui.tsx              Snippet, TagChip, Badge, Spinner, LoadingState, EmptyState,
-    │   │                       Pagination, SearchBar, Monogram, GroupChip, contrastText,
-    │   │                       ViewToggle/useViewMode, useTheme
-    │   ├── filters.tsx         TagSuggest, RemovablePill, Segmented, FieldsDropdown, CommitNumberInput
+    │   ├── m3.tsx              m3e wrappers: Icon, Button, LinkButton, IconButton, Select, TextField,
+    │   │                       Switch, Segmented, Dialog, Skeleton, LoadingIndicator, LinearProgress, toast
+    │   ├── icons.ts            registers every icon name used (one import per icon)
+    │   ├── skeletons.tsx       page-shaped skeleton loaders
+    │   ├── ui.tsx              Snippet, TagChip, Badge, EmptyState, Section, Pagination, SearchBar,
+    │   │                       Monogram, GroupChip, contrastText, formatDate, ViewToggle/useViewMode
+    │   ├── filters.tsx         TagSuggest, RemovablePill, Segmented (re-export), FieldsDropdown, CommitNumberInput
     │   ├── RichText.tsx        RichText renderer + useRenderHtml()
     │   ├── MarkdownEditor.tsx  highlighted textarea overlay + preview tab
-    │   ├── JsonModal.tsx       syntax-highlighted JSON viewer modal
-    │   ├── ImportModal.tsx     card upload modal
+    │   ├── JsonModal.tsx       syntax-highlighted JSON viewer dialog
+    │   ├── ImportModal.tsx     card upload dialog
     │   └── PersonaLinkModal.tsx  connect/disconnect personas for a character
     └── pages/
         ├── LibraryPage.tsx         /
@@ -66,10 +78,15 @@ web/
 
 ## 3. Application shell (`App.tsx`)
 
-- **Header** (sticky, blurred): "Chartreuse" brand link → `/`; nav links
-  Library (`/`, `end` match), Lorebooks, Personas, Imports, Settings (active
-  link highlighted); **Import** button opens `ImportModal`; theme toggle (☀️/🌙).
+- **Top app bar** (sticky, blurred): "Chartreuse" brand link → `/`; nav links
+  with icons — Library (`/`, `end` match), Lorebooks, Personas, Imports,
+  Settings. The active link gets a secondary-container pill. Below the `lg`
+  breakpoint only the icons are shown (the label stays in `title` /
+  `aria-label`). A filled **Import** button opens `ImportModal`; an icon
+  button toggles light/dark (`toggleDark`).
 - **Main**: `max-w-6xl` centered container.
+- **Code splitting**: every page and `ImportModal` load through `React.lazy`.
+  The route `<Suspense>` fallback is a card-grid skeleton.
 
 ### Route table
 
@@ -125,7 +142,9 @@ links work.
 ## 5. Server-state management (TanStack Query)
 
 Defaults (`main.tsx`): `staleTime: 10_000`, `retry: 1`. Mutations use
-`useMutation` and invalidate related keys on success.
+`useMutation` and invalidate related keys on success. List queries use
+`placeholderData: keepPreviousData`, so a filter change keeps the old results
+on screen (dimmed) instead of flashing a skeleton.
 
 ### 5.1 Query keys
 
@@ -133,7 +152,7 @@ Defaults (`main.tsx`): `staleTime: 10_000`, `retry: 1`. Mutations use
 | --- | --- | --- |
 | `['characters', qs]` | `api.characters` | LibraryPage (qs = serialized params) |
 | `['character', id]` | `api.character` | CharacterDetailPage |
-| `['character-raw', id]` | `api.characterRaw` | CharacterDetailPage (enabled only when the Raw JSON modal opens; `staleTime: Infinity`) |
+| `['character-raw', id]` | `api.characterRaw` | CharacterDetailPage (enabled only when the Raw JSON dialog opens; `staleTime: Infinity`) |
 | `['character-chats', id]` | `api.characterChats` | CharacterDetailPage (tab count) + ChatsSection (same key → one fetch) |
 | `['character-suggest', q]` | `api.characters({q, fields:'name', limit:8})` | PersonaEditor CharacterSuggest |
 | `['tags']` | `api.tags` | LibraryPage |
@@ -153,7 +172,7 @@ Defaults (`main.tsx`): `staleTime: 10_000`, `retry: 1`. Mutations use
 | After | Invalidates |
 | --- | --- |
 | Card upload with ≥ 1 `imported` | `characters`, `tags` |
-| Link/unlink persona (modal) | `['character', id]`, `personas` |
+| Link/unlink persona (dialog) | `['character', id]`, `personas` |
 | Persona save | `personas`, `['persona', id]`, `persona-groups` |
 | Persona delete | `personas` |
 | Group create/update/delete | `persona-groups`, `personas` |
@@ -181,7 +200,7 @@ friendly) and update them with `setSearchParams(next, { replace: true })`:
 
 | Key | Values | Meaning |
 | --- | --- | --- |
-| `chartreuse-theme` | `dark` \| `light` | Theme; absent → OS `prefers-color-scheme`. Applied pre-paint in `index.html`. |
+| `chartreuse-theme` | JSON `{ seed, scheme, variant, contrast }` | Theme: seed color (hex, default `#d97757`); `scheme` `light` / `dark` / `auto` (follow OS); M3 palette `variant`; `contrast` `standard` / `medium` / `high`. Legacy plain `"light"` / `"dark"` values are migrated. Applied pre-paint in `index.html`. |
 | `chartreuse-view-characters` | `grid` \| `list` | Library view mode (default grid). |
 | `chartreuse-view-lorebooks` | `grid` \| `list` | Lorebooks view mode (default list). |
 
@@ -190,33 +209,54 @@ The **render HTML** preference is *not* local — it is a server setting
 
 ---
 
-## 8. Theming and design language (`src/theme.css`)
+## 8. Theming and design language
 
-- Tailwind 4 `@theme` tokens; dark mode is class-based
-  (`@custom-variant dark (&:where(.dark, .dark *))`) toggled on `<html>`.
-- Palette ("warm ivory" light / "warm charcoal" dark), referenced as Tailwind
-  color utilities (`bg-paper`, `text-ink-muted`, `border-line`, `bg-accent`, …):
+The design language is Material 3 Expressive via m3e.
 
-| Token | Light | Dark | Use |
-| --- | --- | --- | --- |
-| `paper` | `#faf9f5` | `#262624` | page background |
-| `surface` | `#ffffff` | `#2f2f2c` | cards/panels |
-| `surface-2` | `#f4f2ec` | `#383835` | insets, code, image placeholders |
-| `line` | `#e8e4da` | `#3f3e39` | borders |
-| `ink` | `#3d3929` | `#eceae2` | text |
-| `ink-muted` | `#8a8572` | `#a8a595` | secondary text |
-| `accent` | `#d97757` | `#d97757` | primary buttons, focus |
-| `accent-deep` | `#c05d3d` | `#e08a6c` | links, active states |
-| `accent-soft` | `#f5e5de` | `#46342c` | chips, highlights, `<mark>` |
-| `danger` | `#b3582f` | `#e0815c` | destructive actions, errors |
+- `index.html` places `<m3e-theme id="app-theme" motion="expressive">`
+  directly under `<body>`, wrapping `#root`. m3e generates the full
+  `--md-sys-color-*` scheme from the seed color and applies it to the whole
+  document, so overlays appended to `<body>` (menus, snackbars) are themed
+  too.
+- `ThemeProvider` (`src/theme/ThemeProvider.tsx`) owns the preferences. It
+  writes `color` / `scheme` / `variant` / `contrast` onto that element, keeps
+  the `.dark` class on `<html>` in sync for Tailwind's `dark:` variant, and
+  persists them to `localStorage`. `useAppTheme()` returns
+  `{ prefs, dark, update, toggleDark }`. `SEED_PRESETS` lists the swatches
+  shown in Settings.
+- `src/theme.css` bridges the Tailwind color utilities to M3 roles, so pages
+  keep using `bg-surface`, `text-ink-muted`, … :
 
-- Fonts: `font-display` Lora (headings, names), `font-sans` Inter (UI),
-  `font-mono` JetBrains Mono. Radius token `rounded-card` = 1 rem.
-- `.markdown-preview` — hand-written styles for rendered markdown (headings,
-  lists, blockquote, code, links, hr) since no typography plugin is used.
-- `mark, .snippet-mark` — search-hit highlight.
-- Runtime colors (persona groups) are applied with inline `style`, with
-  `contrastText()` picking black/white text by luminance.
+| Tailwind token | M3 role |
+| --- | --- |
+| `paper` | `surface` (page background) |
+| `surface` / `surface-2` / `surface-3` | `surface-container-low` / `-container` / `-container-high` |
+| `line` / `outline` | `outline-variant` / `outline` |
+| `ink` / `ink-muted` | `on-surface` / `on-surface-variant` |
+| `accent`, `accent-deep` / `on-accent` | `primary` / `on-primary` |
+| `accent-soft` / `on-accent-soft` | `secondary-container` / `on-secondary-container` |
+| `primary-container`, `tertiary-container` (+ `on-…`) | same-named roles |
+| `secondary`, `tertiary` | same-named roles |
+| `danger` / `danger-container` / `on-danger-container` | `error` / `error-container` / `on-error-container` |
+
+- Shape: `rounded-card` = M3 large corner (16 px); `--radius-xl-m3` = extra
+  large (28 px), used for cards and panels.
+- Helper classes:
+  - `.m3-tile`: tonal hover plus a corner morph on cards.
+  - `.density-2` / `.density-3`: compact m3e controls.
+  - `.m3-chip` / `.m3-chip-outline`: lightweight static chips for long lists.
+  - `.danger-icon` / `.danger-button`: error-colored m3e buttons.
+  - `m3e-input-chip.excluded-chip`: chips for excluded tags.
+- m3e components render in shadow DOM. Style them with `--m3e-*` custom
+  properties or attributes, not with Tailwind classes aimed at their
+  internals.
+- Fonts: Roboto Flex for everything (`font-display` and `font-sans`),
+  JetBrains Mono for `font-mono`.
+- `.markdown-preview` holds hand-written styles for rendered markdown, since no
+  typography plugin is used.
+- `mark, .snippet-mark` style search-hit highlights.
+- Runtime colors (persona groups) are applied with inline `style`;
+  `contrastText()` picks black or white text by luminance.
 
 ---
 
@@ -224,31 +264,37 @@ The **render HTML** preference is *not* local — it is a server setting
 
 - One page component per route in `pages/`; page-private subcomponents live
   in the same file (e.g. `CardTile`, `ChatsSection`, `GroupManagerModal`).
+- Use the wrappers in `components/m3.tsx` rather than m3e elements directly.
+  Add new icon names to `components/icons.ts`, because unregistered icons
+  render blank.
 - Never render untrusted HTML with `dangerouslySetInnerHTML`; highlighting
   (`Snippet`, `JsonModal`, `MarkdownEditor`) tokenizes into React spans.
-- Modals: fixed overlay, click backdrop or press Esc to close, lock body scroll
-  while open (`document.body.style.overflow = 'hidden'`).
+- Modals use the `Dialog` wrapper (`m3e-dialog`). It is open while mounted,
+  and Esc, the backdrop and the close button all call `onClose`.
 - Destructive actions ask `window.confirm`; rename uses `window.prompt`.
-- Loading → `LoadingState`; errors / empty → `EmptyState`.
+- On first load, pages show a page-shaped skeleton from `skeletons.tsx` (no
+  spinners). Errors and empty states use `EmptyState`. Mutation feedback goes
+  through the `toast()` snackbar.
 - Images use `loading="lazy"` in lists; missing avatars fall back to `Monogram`.
-- Timestamps are shown as the raw server string (UTC, `YYYY-MM-DD HH:MM:SS`).
+- Timestamps (ISO strings from the API) are shown in the browser locale with
+  `formatDate()`.
 
 ---
 
-## 10. Known quirks and gaps (as of `584c129`)
+## 10. Known quirks and gaps
 
-- `PersonaEditorPage` back link has a class typo (`hover:t ext-accent-deep`),
-  so its hover color does not apply.
 - Character page persona avatars use `personaAvatarUrl(p.id, '')` (no
   cache-busting version), so a changed persona avatar can show stale for up to
   a day there.
 - Deleting a character or lorebook navigates back without invalidating the list
   query; the deleted item can appear until the 10 s `staleTime` elapses / refetch.
+- `LorebooksPage` builds the next params from the render snapshot (unlike
+  Library/Personas).
 - Editing persona links from the persona editor does not invalidate
   `['character', id]`; open character pages refresh on their next refetch.
 - **Bug:** the Library "Creator" advanced filter writes `creator` to the URL
   but `LibraryPage` never forwards it to `GET /api/characters`, so it has no
-  effect. The input is also uncontrolled (`defaultValue`), so it does not clear
-  if the URL param is removed elsewhere.
+  effect.
 - No React error boundary and no frontend tests.
-- `LorebooksPage` builds the next params from the render snapshot (unlike Library/Personas).
+- The main bundle is large (~870 kB minified) because m3e's color and motion
+  code lands in the entry chunk; pages themselves are split.

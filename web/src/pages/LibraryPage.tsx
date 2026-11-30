@@ -1,10 +1,12 @@
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
 import type { CharacterSummary } from '@chartreuse/shared';
 import { api, avatarUrl } from '../api/client';
+import { Icon, Select, TextField } from '../components/m3';
+import { CardGridSkeleton } from '../components/skeletons';
 import {
   EmptyState,
-  LoadingState,
   Monogram,
   Pagination,
   SearchBar,
@@ -71,7 +73,12 @@ export function LibraryPage() {
   const list = useQuery({
     queryKey: ['characters', queryParams.toString()],
     queryFn: () => api.characters(queryParams),
+    // Keep the previous page/filter results visible while refetching; the
+    // skeleton only shows on first load.
+    placeholderData: keepPreviousData,
   });
+  const [creator, setCreator] = useState(params.get('creator') ?? '');
+  useEffect(() => setCreator(params.get('creator') ?? ''), [params]);
   const allTags = useQuery({ queryKey: ['tags'], queryFn: api.tags });
   const takenTags = [...tags, ...excludeTags];
   const [view, setView] = useViewMode('chartreuse-view-characters', 'grid');
@@ -98,18 +105,19 @@ export function LibraryPage() {
               placeholder="Search all character fields…"
             />
           </div>
-          <select
+          <Select
+            label="Sort by"
+            className="w-48"
             value={sort}
-            onChange={(e) => update({ sort: e.target.value || null })}
-            className="rounded-xl border border-line bg-surface px-2.5 py-2.5 text-sm"
-            title="Sort results"
-          >
-            <option value="">{q ? 'SORT: relevance' : 'SORT: recently updated'}</option>
-            <option value="name">SORT: name</option>
-            <option value="created_at">SORT: newest import</option>
-            <option value="updated_at">SORT: recently updated</option>
-            <option value="text_length">SORT: card length</option>
-          </select>
+            onChange={(v) => update({ sort: v || null })}
+            options={[
+              { value: '', label: q ? 'Relevance' : 'Recently updated' },
+              { value: 'name', label: 'Name' },
+              { value: 'created_at', label: 'Newest import' },
+              ...(q ? [{ value: 'updated_at', label: 'Recently updated' }] : []),
+              { value: 'text_length', label: 'Card length' },
+            ]}
+          />
           <div className="w-56">
             <TagSuggest
               options={allTags.data ?? []}
@@ -144,11 +152,13 @@ export function LibraryPage() {
         )}
 
         {/* advanced filters, collapsed by default */}
-        <details className="rounded-card border border-line bg-surface">
-          <summary className="cursor-pointer px-4 py-2.5 text-sm text-ink-muted hover:text-ink">
+        <details className="group rounded-[var(--radius-xl-m3)] bg-surface">
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-5 py-3 text-sm font-medium text-ink-muted hover:text-ink">
+            <Icon name="tune" />
             Advanced filters
+            <Icon name="chevron_right" className="ml-auto transition-transform group-open:rotate-90" />
           </summary>
-          <fieldset className="grid gap-x-8 gap-y-4 border-t border-line px-4 py-4 text-sm sm:grid-cols-2">
+          <fieldset className="grid gap-x-8 gap-y-4 px-5 pb-5 text-sm sm:grid-cols-2">
             <label className="space-y-1.5">
               <span className="block text-xs text-ink-muted">Lorebook</span>
               <Segmented
@@ -214,22 +224,21 @@ export function LibraryPage() {
 
             <label className="space-y-1.5">
               <span className="block text-xs text-ink-muted">Creator</span>
-              <input
-                type="text"
-                defaultValue={params.get('creator') ?? ''}
-                placeholder="exact creator name…"
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') update({ creator: e.currentTarget.value || null });
-                }}
-                onBlur={(e) => update({ creator: e.target.value || null })}
-                className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs focus:border-accent focus:outline-none"
+              <TextField
+                value={creator}
+                onChange={setCreator}
+                placeholder="Exact creator name…"
+                onEnter={() => update({ creator: creator || null })}
+                onBlur={() => update({ creator: creator || null })}
+                dense
+                className="w-full"
               />
             </label>
           </fieldset>
         </details>
       </div>
 
-      {list.isLoading && <LoadingState />}
+      {list.isLoading && <CardGridSkeleton view={view} count={24} />}
       {list.isError && <EmptyState title="Could not load the library" hint={String(list.error)} />}
       {list.data && list.data.items.length === 0 && (
         <EmptyState
@@ -238,6 +247,7 @@ export function LibraryPage() {
         />
       )}
 
+      <div className={`transition-opacity ${list.isPlaceholderData ? 'opacity-60' : ''}`}>
       {view === 'grid' ? (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {(list.data?.items ?? []).map((ch) => (
@@ -251,6 +261,7 @@ export function LibraryPage() {
           ))}
         </ul>
       )}
+      </div>
 
       {list.data && (
         <Pagination
@@ -273,7 +284,7 @@ function CardRow({ character: ch }: { character: CharacterSummary }) {
     <li>
       <Link
         to={`/characters/${ch.id}`}
-        className="flex items-center gap-4 rounded-card border border-line bg-surface px-4 py-2.5 transition-shadow hover:shadow-md hover:shadow-ink/5"
+        className="flex items-center gap-4 rounded-card bg-surface px-4 py-2.5 transition-all hover:bg-surface-2 hover:shadow-md hover:shadow-black/10"
       >
         <div className="h-16 w-12 shrink-0 overflow-hidden rounded-lg bg-surface-2">
           {ch.hasAvatar ? (
@@ -318,7 +329,7 @@ function CardTile({ character: ch }: { character: CharacterSummary }) {
   return (
     <Link
       to={`/characters/${ch.id}`}
-      className="group overflow-hidden rounded-card border border-line bg-surface transition-shadow hover:shadow-md hover:shadow-ink/5"
+      className="group overflow-hidden rounded-card bg-surface transition-all duration-300 hover:-translate-y-0.5 hover:rounded-[var(--radius-xl-m3)] hover:bg-surface-2 hover:shadow-lg hover:shadow-black/15"
     >
       <div className="relative aspect-[2/3] overflow-hidden bg-surface-2">
         {ch.hasAvatar ? (
@@ -334,9 +345,9 @@ function CardTile({ character: ch }: { character: CharacterSummary }) {
         {ch.hasLorebook && (
           <span
             title="Has linked lorebook"
-            className="absolute right-2 top-2 rounded-full bg-paper/85 px-1.5 py-0.5 text-xs backdrop-blur"
+            className="absolute right-2 top-2 flex rounded-full bg-primary-container p-1 text-on-primary-container [--m3e-icon-size:18px]"
           >
-            📖
+            <Icon name="menu_book" />
           </span>
         )}
       </div>

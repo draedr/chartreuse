@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Link, useParams } from 'react-router-dom';
+import { useParams } from 'react-router-dom';
 import type { ChatMessage } from '@chartreuse/shared';
 import { api, chatDownloadUrl } from '../api/client';
 import { RichText, useRenderHtml } from '../components/RichText';
-import { EmptyState, LoadingState } from '../components/ui';
+import { EmptyState } from '../components/ui';
+import { Button, IconButton, LinkButton } from '../components/m3';
+import { ChatViewSkeleton } from '../components/skeletons';
 
 export function ChatViewPage() {
   const { id, chatId } = useParams();
@@ -18,7 +20,22 @@ export function ChatViewPage() {
   });
   const renderHtml = useRenderHtml();
 
-  if (chat.isLoading) return <LoadingState />;
+  const back = (
+    <div className="mb-2">
+      <LinkButton to={`/characters/${characterId}`} variant="text" icon="arrow_back">
+        Back to character
+      </LinkButton>
+    </div>
+  );
+
+  if (chat.isLoading) {
+    return (
+      <div className="space-y-4">
+        {back}
+        <ChatViewSkeleton />
+      </div>
+    );
+  }
   if (chat.isError || !chat.data) {
     return <EmptyState title="Chat not found" hint={String(chat.error ?? '')} />;
   }
@@ -26,17 +43,10 @@ export function ChatViewPage() {
 
   return (
     <div className="space-y-4">
+      {back}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <div className="mb-2">
-            <Link
-              to={`/characters/${characterId}`}
-              className="text-sm text-ink-muted hover:text-accent-deep"
-            >
-              ← Back to character
-            </Link>
-          </div>
-          <h1 className="truncate font-display text-xl leading-snug" title={c.originalFilename}>
+          <h1 className="truncate font-display text-2xl leading-snug" title={c.originalFilename}>
             {c.originalFilename}
           </h1>
           <p className="text-xs text-ink-muted">
@@ -45,12 +55,9 @@ export function ChatViewPage() {
             {c.createDate && <> · {c.createDate}</>}
           </p>
         </div>
-        <a
-          href={chatDownloadUrl(c.id)}
-          className="rounded-lg bg-accent px-3 py-1.5 text-sm text-white hover:bg-accent-deep"
-        >
+        <Button variant="filled" icon="download" href={chatDownloadUrl(c.id)} download>
           Download .jsonl
-        </a>
+        </Button>
       </div>
 
       <div className="space-y-3">
@@ -73,9 +80,11 @@ function MessageBubble({ message, renderHtml }: { message: ChatMessage; renderHt
 
   const mine = message.isUser;
   const align = mine ? 'items-end' : 'items-start';
+  // M3 chat bubbles: user = primary container, character = surface container,
+  // with the corner nearest the speaker tightened.
   const bubble = mine
-    ? 'bg-accent-soft/60 border-accent/30'
-    : 'bg-surface border-line';
+    ? 'bg-primary-container text-on-primary-container rounded-[var(--radius-xl-m3)] rounded-br-md'
+    : 'bg-surface-2 rounded-[var(--radius-xl-m3)] rounded-bl-md';
 
   return (
     <div className={`flex flex-col gap-1 ${align}`}>
@@ -84,34 +93,30 @@ function MessageBubble({ message, renderHtml }: { message: ChatMessage; renderHt
         {message.model && <span className="font-mono">{message.model}</span>}
         {message.sendDate && <span>{message.sendDate}</span>}
       </div>
-      <div className={`max-w-[85%] rounded-card border px-4 py-3 text-sm leading-relaxed ${bubble}`}>
+      <div className={`max-w-[85%] px-4 py-3 text-sm leading-relaxed ${bubble}`}>
         {text.trim() ? (
           <RichText text={text} allowHtml={renderHtml} />
         ) : (
-          <span className="text-ink-muted">(empty message)</span>
+          <span className="opacity-70">(empty message)</span>
         )}
       </div>
       {hasSwipes && (
-        <div className="flex items-center gap-2 px-1 text-xs">
-          <button
-            type="button"
+        <div className="flex items-center gap-1 text-xs">
+          <IconButton
+            icon="chevron_left"
+            label="Previous swipe"
             disabled={swipe <= 0}
             onClick={() => setSwipe(swipe - 1)}
-            className="rounded-md border border-line px-2 py-0.5 disabled:opacity-40 hover:border-accent/50"
-          >
-            ←
-          </button>
+          />
           <span className="text-ink-muted">
             {swipe + 1} / {message.swipes.length}
           </span>
-          <button
-            type="button"
+          <IconButton
+            icon="chevron_right"
+            label="Next swipe"
             disabled={swipe >= message.swipes.length - 1}
             onClick={() => setSwipe(swipe + 1)}
-            className="rounded-md border border-line px-2 py-0.5 disabled:opacity-40 hover:border-accent/50"
-          >
-            →
-          </button>
+          />
         </div>
       )}
     </div>

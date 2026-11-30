@@ -2,46 +2,120 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/*
+ * Material 3 bridge: the legacy Tailwind token names now resolve to the
+ * dynamic M3 color roles emitted by the document-level <m3e-theme>
+ * (seed color + scheme + variant chosen in Settings). Existing utility
+ * classes (bg-surface, text-ink-muted, border-line, …) therefore follow the
+ * runtime palette without per-file changes.
+ */
 @theme {
-  /* Claude-inspired palette — warm ivory light, warm charcoal dark */
-  --color-paper: #faf9f5;
-  --color-surface: #ffffff;
-  --color-surface-2: #f4f2ec;
-  --color-line: #e8e4da;
-  --color-ink: #3d3929;
-  --color-ink-muted: #8a8572;
-  --color-accent: #d97757;
-  --color-accent-deep: #c05d3d;
-  --color-accent-soft: #f5e5de;
-  --color-danger: #b3582f;
+  --color-paper: var(--md-sys-color-surface);
+  --color-surface: var(--md-sys-color-surface-container-low);
+  --color-surface-2: var(--md-sys-color-surface-container);
+  --color-surface-3: var(--md-sys-color-surface-container-high);
+  --color-line: var(--md-sys-color-outline-variant);
+  --color-outline: var(--md-sys-color-outline);
+  --color-ink: var(--md-sys-color-on-surface);
+  --color-ink-muted: var(--md-sys-color-on-surface-variant);
+  --color-accent: var(--md-sys-color-primary);
+  --color-on-accent: var(--md-sys-color-on-primary);
+  --color-accent-deep: var(--md-sys-color-primary);
+  --color-accent-soft: var(--md-sys-color-secondary-container);
+  --color-on-accent-soft: var(--md-sys-color-on-secondary-container);
+  --color-primary-container: var(--md-sys-color-primary-container);
+  --color-on-primary-container: var(--md-sys-color-on-primary-container);
+  --color-tertiary: var(--md-sys-color-tertiary);
+  --color-secondary: var(--md-sys-color-secondary);
+  --color-tertiary-container: var(--md-sys-color-tertiary-container);
+  --color-on-tertiary-container: var(--md-sys-color-on-tertiary-container);
+  --color-danger: var(--md-sys-color-error);
+  --color-danger-container: var(--md-sys-color-error-container);
+  --color-on-danger-container: var(--md-sys-color-on-error-container);
 
-  --font-display: 'Lora Variable', Georgia, serif;
-  --font-sans: 'Inter Variable', system-ui, sans-serif;
+  --font-display: 'Roboto Flex Variable', system-ui, sans-serif;
+  --font-sans: 'Roboto Flex Variable', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
 
-  --radius-card: 1rem;
+  /* M3 shape scale */
+  --radius-card: var(--md-sys-shape-corner-large, 16px);
+  --radius-xl-m3: var(--md-sys-shape-corner-extra-large, 28px);
 }
 
-.dark {
-  --color-paper: #262624;
-  --color-surface: #2f2f2c;
-  --color-surface-2: #383835;
-  --color-line: #3f3e39;
-  --color-ink: #eceae2;
-  --color-ink-muted: #a8a595;
-  --color-accent: #d97757;
-  --color-accent-deep: #e08a6c;
-  --color-accent-soft: #46342c;
-  --color-danger: #e0815c;
+html,
+body {
+  min-height: 100%;
 }
 
 body {
   @apply bg-paper text-ink font-sans antialiased;
+  margin: 0;
+}
+
+/* The theme element and the React root are plain block containers. */
+m3e-theme#app-theme {
+  display: block;
+  min-height: 100vh;
+}
+
+/* Headings use the expressive Roboto Flex width/weight axes. */
+.font-display {
+  font-variation-settings: 'wdth' 110;
+  letter-spacing: -0.01em;
 }
 
 mark,
 .snippet-mark {
-  @apply bg-accent-soft text-inherit rounded-xs px-0.5;
+  @apply bg-tertiary-container text-on-tertiary-container rounded-xs px-0.5;
+}
+
+/* Interactive M3 surface tile (list rows, cards): tonal hover + shape morph. */
+.m3-tile {
+  @apply rounded-card bg-surface transition-all duration-300;
+}
+.m3-tile:hover {
+  @apply bg-surface-2 shadow-md shadow-black/10;
+  border-radius: var(--radius-xl-m3);
+}
+
+/* Lightweight static M3 chip (assist-chip look, small density). */
+.m3-chip {
+  @apply inline-flex items-center rounded-lg bg-accent-soft px-2.5 py-0.5 text-xs font-medium text-on-accent-soft;
+}
+.m3-chip-outline {
+  @apply inline-flex items-center rounded-lg px-2.5 py-0.5 text-xs text-ink-muted ring-1 ring-inset ring-outline;
+}
+
+/* Excluded-tag input chips use the error palette. */
+m3e-input-chip.excluded-chip {
+  --m3e-chip-label-text-color: var(--md-sys-color-error);
+  --m3e-chip-outline-color: var(--md-sys-color-error);
+}
+
+/* Destructive icon buttons / buttons. */
+m3e-icon-button.danger-icon {
+  color: var(--md-sys-color-error);
+  --m3e-icon-button-icon-color: var(--md-sys-color-error);
+}
+m3e-button.danger-button {
+  --m3e-text-button-label-text-color: var(--md-sys-color-error);
+  --m3e-outlined-button-label-text-color: var(--md-sys-color-error);
+  --m3e-outlined-button-outline-color: var(--md-sys-color-error);
+  --m3e-button-icon-color: var(--md-sys-color-error);
+  color: var(--md-sys-color-error);
+}
+
+/* Compact density for toolbar controls (selects, segmented buttons, fields). */
+.density-3 {
+  --md-sys-density-scale: -3;
+}
+.density-2 {
+  --md-sys-density-scale: -2;
+}
+
+/* Full-width M3 form fields where needed. */
+m3e-form-field.w-full {
+  width: 100%;
 }
 
 /* Rendered markdown (persona descriptions) — manual, no typography plugin */
@@ -71,3 +145,12 @@ mark,
 .markdown-preview a { @apply text-accent-deep underline underline-offset-2; }
 .markdown-preview hr { @apply my-4 border-line; }
 .markdown-preview strong { @apply font-bold; }
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

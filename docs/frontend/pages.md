@@ -42,14 +42,15 @@ updated"), name, newest import (`created_at`), recently updated, card length.
 3. Collapsible **Advanced filters** (`<details>`, closed by default).
 4. Results:
    - **Grid** (2–5 columns): `CardTile` — 2:3 avatar (hover zoom) or monogram,
-     📖 badge if `hasLorebook`, name, "by creator · N chars" (`1.2k` format),
+     book-icon badge if `hasLorebook`, name, "by creator · N chars" (`1.2k` format),
      2-line snippet when searching, up to 3 tags + "+N".
    - **List**: `CardRow` — small avatar, name, creator · length · "has lorebook",
      1-line snippet, up to 4 tags (hidden on small screens).
 5. Pagination ("Page X of Y · N total").
 
-States: loading spinner; error → "Could not load the library"; empty → "No
-characters found" with a hint to drop cards or adjust filters.
+States: first load → `CardGridSkeleton` in the current view mode; refetches
+keep the previous results (dimmed); error → "Could not load the library";
+empty → "No characters found" with a hint to drop cards or adjust filters.
 
 ---
 
@@ -84,7 +85,7 @@ characters found" with a hint to drop cards or adjust filters.
 - `FieldSection` for, in order: Creator Notes, Description, Personality,
   Scenario, First Message, Example Messages, System Prompt, Post-History
   Instructions. Each is a `<details>` (open unless empty; empty shows
-  "(empty)"), with a **copy** button (copies raw text, shows "copied ✓").
+  "(empty)"), with a copy icon button (copies raw text, toast "<Field> copied").
   Body: `RichText` with `markdown={false}` — plain text with preserved
   whitespace when HTML rendering is off; markdown + raw HTML when on.
 - `GreetingsSection` — alternate greetings with ← `i / n` → pager, same rendering.
@@ -98,7 +99,10 @@ characters found" with a hint to drop cards or adjust filters.
   **Rename** (`prompt`, PATCH), **Download** (link), **Delete** (confirm).
 - Empty: "No chats yet. Upload a SillyTavern .jsonl backup to view it here."
 
-States: loading spinner; error/404 → "Character not found".
+Mutations report through `toast()` (chat uploaded / deleted, character removed).
+
+States: loading → `CharacterDetailSkeleton` (chat list → `RowsSkeleton`);
+error/404 → "Character not found".
 
 ---
 
@@ -111,7 +115,9 @@ States: loading spinner; error/404 → "Character not found".
   "persona: <userName> · N messages · <createDate>" (parts omitted when empty),
   **Download .jsonl** button.
 - Message list (`MessageBubble` per message):
-  - User messages right-aligned with accent-tinted bubble; others left-aligned.
+  - User messages right-aligned in a primary-container bubble; others
+    left-aligned in a surface-container bubble (corner nearest the speaker
+    tightened).
   - Header: sender name (fallback "You" / "Character"), model (mono), send date.
   - Body: `RichText` (markdown always; raw HTML only if the setting is on);
     "(empty message)" placeholder.
@@ -119,7 +125,7 @@ States: loading spinner; error/404 → "Character not found".
     `min(swipeId, swipes.length-1)`; shows `swipes[i]` (fallback `mes`).
 - System messages (`isSystem`) are rendered like character messages.
 
-States: loading; error → "Chat not found".
+States: loading → `ChatViewSkeleton`; error → "Chat not found".
 
 ---
 
@@ -198,8 +204,8 @@ States: loading; error; empty → "No lorebooks found" with hint.
 
 ## 7. Persona editor — `/personas/new`, `/personas/:id` (`PersonaEditorPage.tsx`)
 
-Create mode when there is no `:id`; edit mode loads `['persona', id]` (loading
-spinner, "Persona not found"). The inner `PersonaForm` is keyed by id so
+Create mode when there is no `:id`; edit mode loads `['persona', id]`
+(`PersonaEditorSkeleton` while loading, "Persona not found" on error). The inner `PersonaForm` is keyed by id so
 navigating between personas remounts it with fresh state.
 
 **Form state** (local until Save): name, subtitle, description (markdown),
@@ -211,8 +217,8 @@ groupId, connected characters (`{id, name}[]`), pending avatar file + object-URL
   you save."); **Group** select (No group / groups / "+ New group…" which
   reveals an inline color + name + **Add** form that creates the group and
   selects it); **Create persona** / **Save** (disabled without a name);
-  **Delete** (edit mode, confirm → `/personas`); status message.
-- Main: name input (display font), subtitle input, `MarkdownEditor` for the
+  **Delete** (edit mode, confirm → `/personas`).
+- Main: name field, subtitle field, `MarkdownEditor` for the
   description (opens on **Preview** for existing personas with a description,
   else **Write**), **Connected characters** panel: `CharacterSuggest`
   (debounced 250 ms name search, `fields=name`, 8 results excluding already
@@ -223,8 +229,8 @@ groupId, connected characters (`{id, name}[]`), pending avatar file + object-URL
 2. `PUT /api/personas/:id` (edit) or `POST /api/personas` (create).
 3. If an avatar file was chosen: `PUT /api/personas/:id/avatar` with the file.
 4. Invalidate `personas`, `['persona', id]`, `persona-groups`.
-5. Edit → "Saved."; create → `navigate('/personas/:newId', { replace: true })`.
-Errors → "Save failed: …". The avatar cannot be removed from the UI (the
+5. Edit → toast "Persona saved"; create → `navigate('/personas/:newId', { replace: true })`.
+Errors → toast "Save failed: …". The avatar cannot be removed from the UI (the
 `DELETE …/avatar` endpoint exists in the client but is unused).
 
 ---
@@ -241,14 +247,16 @@ Errors → "Save failed: …". The avatar cannot be removed from the UI (the
 - `['quarantine', kind]` every 5 s.
 
 **Layout**
-- Header: title, kind filter, **Rescan now** (POST, shows "Rescanning…").
+- Header: title, kind filter, **Rescan now** (POST, shows "Rescanning…", toast
+  "Rescan started").
 - Progress cards (`ProgressCard`) for the selected kind(s): when active,
-  "importing p / t", a progress bar and "found t file(s) — watching is paused
+  "importing p / t", a wavy `LinearProgress` and "found t file(s) — watching is paused
   until the batch finishes"; when idle, "watching for new files" or "watcher
   paused" + "last batch: t file(s)".
 - **Quarantine** section (only if non-empty): file basename (full path in
   tooltip), kind badge, error (truncated, tooltip), **Retry**.
-- **Activity log** table: time, kind (🃏 card / 📖 lorebook), action badge
+- **Activity log** table (`ImportLogSkeleton` on first load; previous rows kept
+  while polling): time (`formatDate`), kind (icon + card / lorebook), action badge
   (accent for imported/updated), file basename, detail — linked to
   `/characters/:id` or `/lorebooks/:id` when the row has an entity.
 - Empty: "Nothing imported yet".
@@ -257,21 +265,32 @@ Errors → "Save failed: …". The avatar cannot be removed from the UI (the
 
 ## 9. Settings — `/settings` (`SettingsPage.tsx`)
 
-**Data**: `['settings']`.
+**Data**: `['settings']` (`SettingsSkeleton` while loading); theme prefs from
+`useAppTheme()`.
 
 **Sections**
-1. Stats: characters, lorebooks, quarantined (counts).
-2. **Watch folders**: cards folder, lorebooks folder (mono inputs), full rescan
-   interval (number, min 10); note that in Docker these are container paths.
-   **Save & restart watchers** sends all three → "Saved — watchers restarted."
-   or "Failed: …"; invalidates `settings`.
-3. **Appearance**: toggle light/dark (same as header).
-4. **Content rendering**: switch (`role="switch"`) → `PUT { renderHtml }`
-   immediately; explains the risk of untrusted HTML.
-5. **Search index**: **Rebuild index** → `POST /api/admin/reindex` → "Search index rebuilt."
+1. **Appearance** (per browser, rendered immediately, independent of the
+   settings query):
+   - **Mode**: segmented Light / Dark / System.
+   - **Color**: seed swatches (`SEED_PRESETS`, each an `m3e-theme-icon`
+     previewing the generated palette) plus a custom color picker; the
+     current hex is shown.
+   - **Palette style** select: tonal spot (default), vibrant, expressive,
+     fidelity, content, neutral.
+   - **Contrast** select: standard / medium / high.
+   - **Reset to default**.
+2. Stats: characters, lorebooks, quarantined (counts, primary-container tiles).
+3. **Watch folders**: cards folder, lorebooks folder, and cron schedules for
+   cards and lorebooks (mono fields); note that in Docker these are container
+   paths. **Save & restart watchers** sends all four → toast "Saved —
+   watchers restarted" or "Failed: …"; invalidates `settings`.
+4. **Content rendering**: `m3e-switch` → `PUT { renderHtml }` immediately;
+   explains the risk of untrusted HTML.
+5. **Search index**: **Rebuild index** → `POST /api/admin/reindex` → toast
+   "Search index rebuilt".
 
 ---
 
-## 10. Global: Import modal (header button)
+## 10. Global: Import dialog (app bar button)
 
 See [components.md §ImportModal](components.md#importmodaltsx). Available on every page.

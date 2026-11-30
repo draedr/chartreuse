@@ -226,8 +226,14 @@ excluded.
   (default `*/5 * * * *` = every 5 minutes; standard 5-field cron syntax,
   validated on save). Saving restarts the watchers live and triggers a
   rescan. Folders are created if missing. In Docker these are *container* paths.
-- Appearance: light/dark theme toggle (also in the header), stored per browser;
-  defaults to the OS preference.
+- Appearance (Material 3 dynamic color, stored per browser):
+  - Mode: Light / Dark / System. The header icon button also toggles
+    light/dark. The default is System (follow the OS).
+  - Theme color: preset swatches or any custom color; every surface and accent
+    is generated from it.
+  - Palette style (tonal spot, vibrant, expressive, fidelity, content,
+    neutral) and contrast level (standard / medium / high).
+  - Reset to default.
 - Content rendering toggle (see 3.7).
 - **Rebuild index** — rebuilds the full-text search index from the database.
 

@@ -1,4 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { M3eFilterChip } from '@m3e/react/chips';
+import { Icon, IconButton, Segmented, TextField } from './m3';
 
 /** Renders server snippets: control-char marker spans (0x01/0x02) become highlighted marks. */
 export function Snippet({ text, className = '' }: { text: string; className?: string }) {
@@ -20,6 +22,14 @@ export function Snippet({ text, className = '' }: { text: string; className?: st
   return <span className={`text-ink-muted ${className}`}>{nodes}</span>;
 }
 
+/** Localized short date-time for ISO / SQL timestamps (falls back to the raw string). */
+export function formatDate(value: string): string {
+  const d = new Date(value.includes('T') ? value : `${value.replace(' ', 'T')}Z`);
+  if (Number.isNaN(d.getTime())) return value;
+  return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+/** Tag chip: a static M3 chip, or a filter chip when clickable. */
 export function TagChip({
   tag,
   active = false,
@@ -29,25 +39,26 @@ export function TagChip({
   active?: boolean;
   onClick?: () => void;
 }) {
-  const base = 'inline-block rounded-full px-2.5 py-0.5 text-xs border transition-colors';
-  const palette = active
-    ? 'bg-accent text-white border-accent'
-    : 'bg-accent-soft/60 text-ink border-transparent hover:border-accent/50';
-  if (!onClick) return <span className={`${base} ${palette}`}>{tag}</span>;
+  if (!onClick) {
+    // Static chips are plain spans styled to the M3 chip spec: lists render
+    // hundreds of them (lorebook keys), which is too many web components.
+    return <span className="m3-chip">{tag}</span>;
+  }
   return (
-    <button type="button" onClick={onClick} className={`${base} ${palette} cursor-pointer`}>
+    <M3eFilterChip className="density-3" selected={active} onClick={onClick}>
       {tag}
-    </button>
+    </M3eFilterChip>
   );
 }
 
+/** Small uppercase status label (tonal for accent). */
 export function Badge({ children, tone = 'neutral' }: { children: ReactNode; tone?: 'neutral' | 'accent' }) {
   return (
     <span
-      className={`inline-block rounded-full border px-2 py-0.5 text-[11px] uppercase tracking-wide ${
+      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wide ${
         tone === 'accent'
-          ? 'border-accent/40 text-accent-deep bg-accent-soft/50'
-          : 'border-line text-ink-muted bg-surface-2'
+          ? 'bg-primary-container text-on-primary-container'
+          : 'bg-surface-3 text-ink-muted'
       }`}
     >
       {children}
@@ -55,37 +66,9 @@ export function Badge({ children, tone = 'neutral' }: { children: ReactNode; ton
   );
 }
 
-export function Spinner({ className = 'h-6 w-6' }: { className?: string }) {
-  return (
-    <svg
-      className={`animate-spin text-ink-muted ${className}`}
-      viewBox="0 0 24 24"
-      fill="none"
-      role="status"
-      aria-label="Loading"
-    >
-      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-      <path
-        className="opacity-75"
-        fill="currentColor"
-        d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"
-      />
-    </svg>
-  );
-}
-
-/** Centered spinner for a loading page or section. */
-export function LoadingState({ className = '' }: { className?: string }) {
-  return (
-    <div className={`flex items-center justify-center py-24 ${className}`}>
-      <Spinner />
-    </div>
-  );
-}
-
 export function EmptyState({ title, hint }: { title: string; hint?: string }) {
   return (
-    <div className="rounded-card border border-line bg-surface p-10 text-center">
+    <div className="rounded-[var(--radius-xl-m3)] bg-surface p-10 text-center">
       <p className="font-display text-lg text-ink">{title}</p>
       {hint && <p className="mt-2 text-sm text-ink-muted">{hint}</p>}
     </div>
@@ -106,26 +89,24 @@ export function Pagination({
   const pages = Math.max(1, Math.ceil(total / limit));
   if (pages <= 1) return null;
   return (
-    <nav className="mt-6 flex items-center justify-center gap-3 text-sm">
-      <button
-        type="button"
+    <nav className="mt-6 flex items-center justify-center gap-2 text-sm" aria-label="Pagination">
+      <IconButton
+        icon="chevron_left"
+        label="Previous page"
+        variant="tonal"
         disabled={page <= 1}
         onClick={() => onPage(page - 1)}
-        className="rounded-lg border border-line bg-surface px-3 py-1.5 disabled:opacity-40 hover:border-accent/50"
-      >
-        ← Prev
-      </button>
-      <span className="text-ink-muted">
+      />
+      <span className="px-2 text-ink-muted">
         Page {page} of {pages} · {total} total
       </span>
-      <button
-        type="button"
+      <IconButton
+        icon="chevron_right"
+        label="Next page"
+        variant="tonal"
         disabled={page >= pages}
         onClick={() => onPage(page + 1)}
-        className="rounded-lg border border-line bg-surface px-3 py-1.5 disabled:opacity-40 hover:border-accent/50"
-      >
-        Next →
-      </button>
+      />
     </nav>
   );
 }
@@ -152,13 +133,15 @@ export function SearchBar({
   }, [local, value, onChange]);
 
   return (
-    <input
+    <TextField
       type="search"
       value={local}
-      autoFocus={autoFocus}
-      onChange={(e) => setLocal(e.target.value)}
+      onChange={setLocal}
       placeholder={placeholder}
-      className="w-full rounded-xl border border-line bg-surface px-4 py-2.5 text-sm placeholder:text-ink-muted/70 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+      autoFocus={autoFocus}
+      prefixIcon="search"
+      dense
+      className="w-full"
     />
   );
 }
@@ -167,7 +150,7 @@ export function Monogram({ name, className = '' }: { name: string; className?: s
   const letter = (name.trim()[0] ?? '?').toUpperCase();
   return (
     <div
-      className={`flex items-center justify-center bg-accent-soft text-accent-deep ${className}`}
+      className={`flex items-center justify-center bg-primary-container text-on-primary-container ${className}`}
     >
       <span className="font-display text-5xl">{letter}</span>
     </div>
@@ -207,8 +190,8 @@ export function GroupChip({
     );
   }
   const style = { backgroundColor: color, color: contrastText(color) };
-  const cls = `inline-block rounded-full px-2.5 py-0.5 text-xs ${
-    active ? 'ring-2 ring-accent ring-offset-1 ring-offset-paper' : ''
+  const cls = `inline-flex items-center gap-1 rounded-lg px-3 py-1 text-xs font-medium transition-shadow ${
+    active ? 'ring-2 ring-accent ring-offset-2 ring-offset-paper' : ''
   }`;
   if (!onClick) {
     return (
@@ -218,7 +201,14 @@ export function GroupChip({
     );
   }
   return (
-    <button type="button" onClick={onClick} className={`${cls} cursor-pointer`} style={style}>
+    <button
+      type="button"
+      onClick={onClick}
+      className={`${cls} cursor-pointer hover:shadow-md`}
+      style={style}
+      aria-pressed={active}
+    >
+      {active && <Icon name="check" className="[--m3e-icon-size:16px]" />}
       {name}
     </button>
   );
@@ -240,33 +230,28 @@ export function useViewMode(storageKey: string, fallback: ViewMode = 'grid'): [V
 }
 
 export function ViewToggle({ mode, onChange }: { mode: ViewMode; onChange: (v: ViewMode) => void }) {
-  const btn = (v: ViewMode, label: string, title: string) => (
-    <button
-      type="button"
-      title={title}
-      onClick={() => onChange(v)}
-      className={`px-2.5 py-2 text-sm transition-colors ${
-        mode === v ? 'bg-accent-soft text-accent-deep' : 'bg-surface text-ink-muted hover:text-ink'
-      }`}
-    >
-      {label}
-    </button>
-  );
   return (
-    <div className="inline-flex overflow-hidden rounded-lg border border-line" role="group">
-      {btn('grid', '▦', 'Grid view')}
-      {btn('list', '☰', 'List view')}
-    </div>
+    <Segmented<ViewMode>
+      label="View mode"
+      value={mode}
+      onChange={onChange}
+      options={[
+        { value: 'grid', icon: 'grid_view', title: 'Grid view' },
+        { value: 'list', icon: 'view_list', title: 'List view' },
+      ]}
+    />
   );
 }
 
-export function useTheme(): [boolean, () => void] {
-  const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'));
-  const toggle = () => {
-    const next = !dark;
-    setDark(next);
-    document.documentElement.classList.toggle('dark', next);
-    localStorage.setItem('chartreuse-theme', next ? 'dark' : 'light');
-  };
-  return [dark, toggle];
+/** M3 surface section (replaces the bordered `rounded-card` boxes). */
+export function Section({
+  children,
+  className = '',
+  as: As = 'section',
+}: {
+  children: ReactNode;
+  className?: string;
+  as?: 'section' | 'div' | 'aside';
+}) {
+  return <As className={`rounded-[var(--radius-xl-m3)] bg-surface p-5 ${className}`}>{children}</As>;
 }

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
 import type { PersonaGroupWithCount, PersonaSummary } from '@chartreuse/shared';
 import { api, personaAvatarUrl } from '../api/client';
@@ -7,12 +7,13 @@ import {
   contrastText,
   EmptyState,
   GroupChip,
-  LoadingState,
   Monogram,
   Pagination,
   SearchBar,
 } from '../components/ui';
 import { Segmented } from '../components/filters';
+import { Button, Dialog, IconButton, LinkButton, Select, TextField } from '../components/m3';
+import { CardGridSkeleton, RowsSkeleton } from '../components/skeletons';
 
 type ShowMode = 'both' | 'personas' | 'groups';
 
@@ -48,6 +49,7 @@ export function PersonasPage() {
     queryKey: ['personas', queryParams.toString()],
     queryFn: () => api.personas(queryParams),
     enabled: wantPersonas,
+    placeholderData: keepPreviousData,
   });
   const groups = useQuery({ queryKey: ['persona-groups'], queryFn: api.personaGroups });
 
@@ -69,51 +71,42 @@ export function PersonasPage() {
               placeholder="Search persona names and descriptions…"
             />
           </div>
-          <select
+          <Select
+            label="Sort by"
+            className="w-40"
             value={sort}
-            onChange={(e) => update({ sort: e.target.value || null })}
-            className="rounded-lg border border-line bg-surface px-2 py-2 text-sm"
-            title="Sort personas"
-          >
-            <option value="">SORT: name</option>
-            <option value="created_at">SORT: created</option>
-            <option value="updated_at">SORT: updated</option>
-          </select>
-          <Segmented
+            onChange={(v) => update({ sort: v || null })}
             options={[
-              { value: 'both' as ShowMode, label: 'groups & personas' },
-              { value: 'personas' as ShowMode, label: 'only personas' },
-              { value: 'groups' as ShowMode, label: 'only groups' },
+              { value: '', label: 'Name' },
+              { value: 'created_at', label: 'Created' },
+              { value: 'updated_at', label: 'Updated' },
+            ]}
+          />
+          <Segmented
+            label="Show"
+            options={[
+              { value: 'both' as ShowMode, label: 'All' },
+              { value: 'personas' as ShowMode, label: 'Personas' },
+              { value: 'groups' as ShowMode, label: 'Groups' },
             ]}
             value={show}
             onChange={(v) => update({ show: v === 'both' ? null : v })}
           />
-          <button
-            type="button"
-            onClick={() => setShowGroupManager(true)}
-            className="rounded-lg border border-line bg-surface px-3 py-2 text-sm hover:border-accent/50"
-          >
+          <Button variant="outlined" icon="palette" onClick={() => setShowGroupManager(true)}>
             Manage groups
-          </button>
-          <Link
-            to="/personas/new"
-            className="rounded-lg bg-accent px-3 py-2 text-sm text-white hover:bg-accent-deep"
-          >
+          </Button>
+          <LinkButton to="/personas/new" variant="filled" icon="add">
             New persona
-          </Link>
+          </LinkButton>
         </div>
 
         {activeGroup && (
           <div className="flex items-center gap-2 text-sm">
+            <Button variant="text" icon="arrow_back" onClick={() => update({ group_id: null })}>
+              All personas
+            </Button>
             <span className="text-ink-muted">Inside group:</span>
             <GroupChip name={activeGroup.name} color={activeGroup.color} />
-            <button
-              type="button"
-              onClick={() => update({ group_id: null })}
-              className="text-accent-deep underline-offset-2 hover:underline"
-            >
-              ← all personas
-            </button>
           </div>
         )}
       </div>
@@ -137,7 +130,7 @@ export function PersonasPage() {
 
       {wantPersonas && (
         <>
-          {list.isLoading && <LoadingState />}
+          {list.isLoading && <CardGridSkeleton view="grid" count={10} />}
           {list.isError && <EmptyState title="Could not load personas" hint={String(list.error)} />}
           {list.data && list.data.items.length === 0 && (
             <EmptyState
@@ -146,7 +139,11 @@ export function PersonasPage() {
             />
           )}
 
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+          <div
+            className={`grid grid-cols-2 gap-4 transition-opacity sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 ${
+              list.isPlaceholderData ? 'opacity-60' : ''
+            }`}
+          >
             {(list.data?.items ?? []).map((p) => (
               <PersonaTile key={p.id} persona={p} />
             ))}
@@ -190,7 +187,7 @@ function GroupFolderTile({
     <button
       type="button"
       onClick={onOpen}
-      className="group overflow-hidden rounded-card border border-line bg-surface text-left transition-shadow hover:shadow-md hover:shadow-ink/5"
+      className="m3-tile group overflow-hidden text-left"
     >
       <div
         className="flex aspect-square items-center justify-center"
@@ -222,7 +219,7 @@ function PersonaTile({ persona: p }: { persona: PersonaSummary }) {
   return (
     <Link
       to={`/personas/${p.id}`}
-      className="group overflow-hidden rounded-card border border-line bg-surface transition-shadow hover:shadow-md hover:shadow-ink/5"
+      className="m3-tile group overflow-hidden"
     >
       <div className="aspect-square overflow-hidden bg-surface-2">
         {p.hasAvatar ? (
@@ -272,63 +269,65 @@ function GroupManagerModal({ onClose }: { onClose: () => void }) {
   const [newName, setNewName] = useState('');
   const [newColor, setNewColor] = useState('#d97757');
 
+  const add = () => {
+    if (!newName.trim()) return;
+    create.mutate({ name: newName.trim(), color: newColor });
+    setNewName('');
+  };
+
   return (
-    <div className="fixed inset-0 z-50" role="dialog" aria-modal="true" aria-label="Manage groups">
-      <div className="absolute inset-0 bg-ink/50" onClick={onClose} />
-      <div className="absolute left-1/2 top-1/2 w-[min(34rem,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-card border border-line bg-surface shadow-2xl shadow-ink/30">
-        <header className="flex items-center justify-between border-b border-line px-4 py-3">
-          <h2 className="font-display text-lg">Persona groups</h2>
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-line text-ink-muted hover:border-accent/50"
-          >
-            ×
-          </button>
-        </header>
-        <div className="max-h-[60vh] space-y-2 overflow-y-auto p-4">
-          {(groups.data ?? []).map((g) => (
-            <GroupRow key={g.id} group={g} onChanged={invalidate} />
-          ))}
-          {(groups.data?.length ?? 0) === 0 && (
-            <p className="text-sm text-ink-muted">No groups yet — create one below.</p>
-          )}
-        </div>
-        <footer className="flex items-center gap-2 border-t border-line p-4">
-          <input
-            type="color"
-            value={newColor}
-            onChange={(e) => setNewColor(e.target.value)}
-            title="Group color"
-            className="h-9 w-9 cursor-pointer rounded-lg border border-line bg-surface"
-          />
-          <input
-            type="text"
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            placeholder="New group name…"
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && newName.trim()) {
-                create.mutate({ name: newName.trim(), color: newColor });
-                setNewName('');
-              }
-            }}
-            className="flex-1 rounded-lg border border-line bg-paper px-3 py-2 text-sm focus:border-accent focus:outline-none"
-          />
-          <button
-            type="button"
-            disabled={!newName.trim() || create.isPending}
-            onClick={() => {
-              create.mutate({ name: newName.trim(), color: newColor });
-              setNewName('');
-            }}
-            className="rounded-lg bg-accent px-3 py-2 text-sm text-white hover:bg-accent-deep disabled:opacity-50"
-          >
-            Add
-          </button>
-        </footer>
+    <Dialog header="Persona groups" onClose={onClose}>
+      <div className="max-h-[60vh] space-y-3 overflow-y-auto py-1">
+        {groups.isLoading && <RowsSkeleton rows={3} />}
+        {(groups.data ?? []).map((g) => (
+          <GroupRow key={g.id} group={g} onChanged={invalidate} />
+        ))}
+        {groups.data && groups.data.length === 0 && (
+          <p className="text-sm text-ink-muted">No groups yet — create one below.</p>
+        )}
       </div>
-    </div>
+      <div className="mt-4 flex items-center gap-2 border-t border-line pt-4">
+        <ColorWell value={newColor} onChange={setNewColor} title="Group color" />
+        <TextField
+          value={newName}
+          onChange={setNewName}
+          placeholder="New group name…"
+          onEnter={add}
+          dense
+          className="flex-1"
+        />
+        <Button variant="filled" icon="add" disabled={!newName.trim() || create.isPending} onClick={add}>
+          Add
+        </Button>
+      </div>
+    </Dialog>
+  );
+}
+
+/** Native color picker styled as an M3 swatch. */
+function ColorWell({
+  value,
+  onChange,
+  title,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  title: string;
+}) {
+  return (
+    <label
+      title={title}
+      className="relative h-10 w-10 shrink-0 cursor-pointer overflow-hidden rounded-full ring-1 ring-line"
+      style={{ backgroundColor: value }}
+    >
+      <input
+        type="color"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        aria-label={title}
+        className="absolute inset-0 cursor-pointer opacity-0"
+      />
+    </label>
   );
 }
 
@@ -354,31 +353,22 @@ function GroupRow({
 
   return (
     <div className="flex items-center gap-2">
-      <input
-        type="color"
-        value={color}
-        onChange={(e) => setColor(e.target.value)}
-        className="h-9 w-9 cursor-pointer rounded-lg border border-line bg-surface"
-      />
-      <input
-        type="text"
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        className="flex-1 rounded-lg border border-line bg-paper px-3 py-2 text-sm focus:border-accent focus:outline-none"
-      />
+      <ColorWell value={color} onChange={setColor} title="Group color" />
+      <TextField value={name} onChange={setName} dense className="flex-1" placeholder="Group name" />
       <span className="w-16 text-right text-xs text-ink-muted">
         {group.personaCount} persona{group.personaCount === 1 ? '' : 's'}
       </span>
-      <button
-        type="button"
+      <IconButton
+        icon="check"
+        label="Save group"
+        variant="tonal"
         disabled={!dirty || !name.trim() || save.isPending}
         onClick={() => save.mutate()}
-        className="rounded-lg border border-line px-2.5 py-1.5 text-xs hover:border-accent/50 disabled:opacity-40"
-      >
-        Save
-      </button>
-      <button
-        type="button"
+      />
+      <IconButton
+        icon="delete"
+        label="Delete group"
+        className="danger-icon"
         onClick={() => {
           if (
             confirm(
@@ -388,10 +378,7 @@ function GroupRow({
             remove.mutate();
           }
         }}
-        className="rounded-lg border border-danger/40 px-2.5 py-1.5 text-xs text-danger hover:bg-danger/10"
-      >
-        Delete
-      </button>
+      />
     </div>
   );
 }

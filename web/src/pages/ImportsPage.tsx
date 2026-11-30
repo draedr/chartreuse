@@ -1,8 +1,11 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
 import type { ImportAction, KindProgress } from '@chartreuse/shared';
 import { api } from '../api/client';
-import { Badge, EmptyState, LoadingState } from '../components/ui';
+import { Badge, EmptyState, Section, formatDate } from '../components/ui';
+import { Segmented } from '../components/filters';
+import { Button, Icon, LinearProgress, toast } from '../components/m3';
+import { BlockSkeleton, ImportLogSkeleton } from '../components/skeletons';
 
 const ACTION_TONE: Record<ImportAction, 'accent' | 'neutral'> = {
   imported: 'accent',
@@ -53,6 +56,7 @@ export function ImportsPage() {
     queryKey: ['imports', apiKind ?? 'both'],
     queryFn: () => api.imports(logParams),
     refetchInterval: importing ? 1_500 : 5_000,
+    placeholderData: keepPreviousData,
   });
   const quarantine = useQuery({
     queryKey: ['quarantine', apiKind ?? 'both'],
@@ -63,6 +67,7 @@ export function ImportsPage() {
   const rescan = useMutation({
     mutationFn: api.rescan,
     onSuccess: () => {
+      toast('Rescan started');
       void queryClient.invalidateQueries({ queryKey: ['imports'] });
       void queryClient.invalidateQueries({ queryKey: ['import-status'] });
     },
@@ -70,6 +75,7 @@ export function ImportsPage() {
   const retry = useMutation({
     mutationFn: (id: number) => api.retryQuarantine(id),
     onSuccess: () => {
+      toast('Retry queued');
       void queryClient.invalidateQueries({ queryKey: ['quarantine'] });
       void queryClient.invalidateQueries({ queryKey: ['imports'] });
     },
@@ -79,32 +85,20 @@ export function ImportsPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center gap-4">
         <h1 className="font-display text-2xl">Imports</h1>
-        <div className="flex overflow-hidden rounded-lg border border-line text-sm" role="group">
-          {KIND_OPTIONS.map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => setKind(opt.value)}
-              className={`px-3 py-1.5 transition-colors ${
-                kind === opt.value
-                  ? 'bg-accent-soft text-accent-deep'
-                  : 'bg-surface text-ink-muted hover:text-ink'
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
+        <Segmented label="Kind" options={KIND_OPTIONS} value={kind} onChange={setKind} />
+        <div className="ml-auto">
+          <Button variant="filled" icon="refresh" onClick={() => rescan.mutate()} disabled={rescan.isPending}>
+            {rescan.isPending ? 'Rescanning…' : 'Rescan now'}
+          </Button>
         </div>
-        <button
-          type="button"
-          onClick={() => rescan.mutate()}
-          disabled={rescan.isPending}
-          className="ml-auto rounded-lg bg-accent px-3 py-1.5 text-sm text-white hover:bg-accent-deep disabled:opacity-50"
-        >
-          {rescan.isPending ? 'Rescanning…' : 'Rescan now'}
-        </button>
       </div>
 
+      {status.isLoading && (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <BlockSkeleton className="h-20 w-full" />
+          <BlockSkeleton className="h-20 w-full" />
+        </div>
+      )}
       {status.data && (
         <div className="grid gap-3 sm:grid-cols-2">
           {(kind === 'both' || kind === 'card') && (
@@ -117,8 +111,8 @@ export function ImportsPage() {
       )}
 
       {(quarantine.data?.length ?? 0) > 0 && (
-        <section className="rounded-card border border-danger/30 bg-surface p-4">
-          <h2 className="mb-2 font-display text-lg">Quarantine</h2>
+        <section className="rounded-[var(--radius-xl-m3)] bg-danger-container/40 p-5">
+          <h2 className="mb-2 font-display text-lg text-danger">Quarantine</h2>
           <ul className="space-y-2 text-sm">
             {quarantine.data!.map((row) => (
               <li key={row.id} className="flex flex-wrap items-center gap-3">
@@ -129,13 +123,14 @@ export function ImportsPage() {
                 <span className="min-w-0 flex-1 truncate text-xs text-danger" title={row.error ?? ''}>
                   {row.error}
                 </span>
-                <button
-                  type="button"
+                <Button
+                  variant="tonal"
+                  size="extra-small"
+                  icon="refresh"
                   onClick={() => retry.mutate(row.id)}
-                  className="rounded-md border border-line px-2 py-1 text-xs hover:border-accent/50"
                 >
                   Retry
-                </button>
+                </Button>
               </li>
             ))}
           </ul>
@@ -144,7 +139,11 @@ export function ImportsPage() {
 
       <section>
         <h2 className="mb-2 font-display text-lg">Activity log</h2>
-        {log.isLoading && <LoadingState />}
+        {log.isLoading && (
+          <Section as="div" className="p-0">
+            <ImportLogSkeleton rows={10} />
+          </Section>
+        )}
         {log.data && log.data.items.length === 0 && (
           <EmptyState
             title="Nothing imported yet"
@@ -152,9 +151,9 @@ export function ImportsPage() {
           />
         )}
         {log.data && log.data.items.length > 0 && (
-          <div className="overflow-hidden rounded-card border border-line bg-surface">
+          <div className="overflow-x-auto rounded-[var(--radius-xl-m3)] bg-surface">
             <table className="w-full text-sm">
-              <thead className="bg-surface-2 text-left text-xs text-ink-muted">
+              <thead className="bg-surface-2 text-left text-xs font-medium text-ink-muted">
                 <tr>
                   <th className="px-3 py-2 font-normal">time</th>
                   <th className="px-3 py-2 font-normal">kind</th>
@@ -166,9 +165,14 @@ export function ImportsPage() {
               <tbody>
                 {log.data.items.map((row) => (
                   <tr key={row.id} className="border-t border-line">
-                    <td className="whitespace-nowrap px-3 py-2 text-xs text-ink-muted">{row.at}</td>
+                    <td className="whitespace-nowrap px-3 py-2 text-xs text-ink-muted">
+                      {formatDate(row.at)}
+                    </td>
                     <td className="px-3 py-2 text-xs text-ink-muted">
-                      {row.kind === 'card' ? '🃏 card' : '📖 lorebook'}
+                      <span className="inline-flex items-center gap-1 [--m3e-icon-size:16px]">
+                        <Icon name={row.kind === 'card' ? 'image' : 'menu_book'} />
+                        {row.kind}
+                      </span>
                     </td>
                     <td className="px-3 py-2">
                       <Badge tone={ACTION_TONE[row.action]}>{row.action}</Badge>
@@ -207,7 +211,7 @@ function ProgressCard({ label, progress }: { label: string; progress: KindProgre
   const pct =
     progress.total > 0 ? Math.round((progress.processed / progress.total) * 100) : 0;
   return (
-    <div className="rounded-card border border-line bg-surface p-4">
+    <div className="rounded-[var(--radius-xl-m3)] bg-surface p-4">
       <div className="flex items-center justify-between text-sm">
         <span className="font-display">{label}</span>
         {progress.active ? (
@@ -223,12 +227,7 @@ function ProgressCard({ label, progress }: { label: string; progress: KindProgre
       </div>
       {progress.active && (
         <>
-          <div className="mt-2 h-2 overflow-hidden rounded-full bg-surface-2">
-            <div
-              className="h-full rounded-full bg-accent transition-all duration-500"
-              style={{ width: `${pct}%` }}
-            />
-          </div>
+          <LinearProgress value={pct} className="mt-3 block w-full" />
           <p className="mt-1.5 text-xs text-ink-muted">
             found {progress.total} file(s) — watching is paused until the batch finishes
           </p>

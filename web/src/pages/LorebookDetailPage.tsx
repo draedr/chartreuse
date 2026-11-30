@@ -3,7 +3,9 @@ import { useMutation, useQuery } from '@tanstack/react-query';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import type { LorebookEntry } from '@chartreuse/shared';
 import { api, lorebookExportUrl } from '../api/client';
-import { Badge, EmptyState, LoadingState, TagChip } from '../components/ui';
+import { Badge, EmptyState, Section, TagChip } from '../components/ui';
+import { Button, LinkButton, TextField, toast } from '../components/m3';
+import { LorebookDetailSkeleton } from '../components/skeletons';
 
 export function LorebookDetailPage() {
   const { id } = useParams();
@@ -18,7 +20,10 @@ export function LorebookDetailPage() {
   });
   const remove = useMutation({
     mutationFn: () => api.deleteLorebook(lorebookId),
-    onSuccess: () => navigate('/lorebooks'),
+    onSuccess: () => {
+      toast('Lorebook removed');
+      navigate('/lorebooks');
+    },
   });
 
   const entries = detail.data?.entries ?? [];
@@ -34,7 +39,22 @@ export function LorebookDetailPage() {
     );
   }, [entries, filter]);
 
-  if (detail.isLoading) return <LoadingState />;
+  const back = (
+    <div className="mb-2">
+      <LinkButton to="/lorebooks" variant="text" icon="arrow_back">
+        Back to lorebooks
+      </LinkButton>
+    </div>
+  );
+
+  if (detail.isLoading) {
+    return (
+      <div className="space-y-4">
+        {back}
+        <LorebookDetailSkeleton />
+      </div>
+    );
+  }
   if (detail.isError || !detail.data) {
     return <EmptyState title="Lorebook not found" hint={String(detail.error ?? '')} />;
   }
@@ -42,12 +62,8 @@ export function LorebookDetailPage() {
 
   return (
     <div className="space-y-4">
-      <div className="mb-2">
-        <Link to="/lorebooks" className="text-sm text-ink-muted hover:text-accent-deep">
-          ← Back to lorebooks
-        </Link>
-      </div>
-      <div className="rounded-card border border-line bg-surface p-4">
+      {back}
+      <Section as="div">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="font-display text-2xl">{lb.name}</h1>
           <Badge tone={lb.origin === 'standalone' ? 'accent' : 'neutral'}>{lb.origin}</Badge>
@@ -60,22 +76,20 @@ export function LorebookDetailPage() {
             </Link>
           )}
           <div className="ml-auto flex gap-2">
-            <a
-              href={lorebookExportUrl(lb.id)}
-              className="rounded-lg bg-accent px-3 py-1.5 text-sm text-white hover:bg-accent-deep"
-            >
+            <Button variant="filled" icon="download" href={lorebookExportUrl(lb.id)} download>
               Export
-            </a>
+            </Button>
             {lb.origin === 'standalone' && (
-              <button
-                type="button"
+              <Button
+                variant="outlined"
+                icon="delete"
+                className="danger-button"
                 onClick={() => {
                   if (confirm(`Remove lorebook "${lb.name}" from the library?`)) remove.mutate();
                 }}
-                className="rounded-lg border border-danger/40 px-3 py-1.5 text-sm text-danger hover:bg-danger/10"
               >
                 Delete
-              </button>
+              </Button>
             )}
           </div>
         </div>
@@ -88,14 +102,16 @@ export function LorebookDetailPage() {
             <span>recursive scanning {lb.recursiveScanning ? 'on' : 'off'}</span>
           )}
         </dl>
-      </div>
+      </Section>
 
-      <input
+      <TextField
         type="search"
         value={filter}
-        onChange={(e) => setFilter(e.target.value)}
+        onChange={setFilter}
         placeholder="Quick filter loaded entries…"
-        className="w-full rounded-xl border border-line bg-surface px-4 py-2 text-sm focus:border-accent focus:outline-none"
+        prefixIcon="search"
+        dense
+        className="w-full"
       />
 
       <ul className="space-y-2">
@@ -114,17 +130,14 @@ function EntryRow({ entry }: { entry: LorebookEntry }) {
   const [expanded, setExpanded] = useState(false);
   const preview = entry.content.length > 180 && !expanded;
   return (
-    <li className="rounded-card border border-line bg-surface px-4 py-3">
+    <li className="rounded-card bg-surface px-4 py-3">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="text-xs text-ink-muted">#{entry.positionIdx + 1}</span>
         {entry.keys.map((k) => (
           <TagChip key={`p-${k}`} tag={k} />
         ))}
         {entry.secondaryKeys.map((k) => (
-          <span
-            key={`s-${k}`}
-            className="rounded-full border border-dashed border-line px-2 py-0.5 text-xs text-ink-muted"
-          >
+          <span key={`s-${k}`} className="m3-chip-outline">
             {k}
           </span>
         ))}

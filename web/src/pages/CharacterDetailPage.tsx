@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import type { CharacterDetail } from '@chartreuse/shared';
@@ -9,8 +9,18 @@ import {
   chatDownloadUrl,
   personaAvatarUrl,
 } from '../api/client';
-import { Badge, EmptyState, GroupChip, LoadingState, Monogram, TagChip } from '../components/ui';
+import {
+  Badge,
+  EmptyState,
+  GroupChip,
+  Monogram,
+  Section,
+  TagChip,
+  formatDate,
+} from '../components/ui';
 import { Segmented } from '../components/filters';
+import { Button, Icon, IconButton, LinkButton, toast } from '../components/m3';
+import { CharacterDetailSkeleton, RowsSkeleton } from '../components/skeletons';
 import { RichText, useRenderHtml } from '../components/RichText';
 import { JsonModal } from '../components/JsonModal';
 import { PersonaLinkModal } from '../components/PersonaLinkModal';
@@ -25,6 +35,21 @@ const FIELD_SECTIONS: { key: keyof CharacterDetail; label: string }[] = [
   { key: 'systemPrompt', label: 'System Prompt' },
   { key: 'postHistoryInstructions', label: 'Post-History Instructions' },
 ];
+
+/** Stops a click inside a <summary> from toggling the surrounding <details>. */
+function SummaryActions({ children }: { children: ReactNode }) {
+  return (
+    <span
+      className="flex items-center gap-1"
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+    >
+      {children}
+    </span>
+  );
+}
 
 export function CharacterDetailPage() {
   const { id } = useParams();
@@ -55,10 +80,28 @@ export function CharacterDetailPage() {
   });
   const remove = useMutation({
     mutationFn: () => api.deleteCharacter(characterId),
-    onSuccess: () => navigate('/'),
+    onSuccess: () => {
+      toast('Character removed from the library');
+      navigate('/');
+    },
   });
 
-  if (detail.isLoading) return <LoadingState />;
+  const back = (
+    <div className="mb-2">
+      <LinkButton to="/" variant="text" icon="arrow_back">
+        Back to library
+      </LinkButton>
+    </div>
+  );
+
+  if (detail.isLoading) {
+    return (
+      <div className="space-y-4">
+        {back}
+        <CharacterDetailSkeleton />
+      </div>
+    );
+  }
   if (detail.isError || !detail.data) {
     return <EmptyState title="Character not found" hint={String(detail.error ?? '')} />;
   }
@@ -66,22 +109,18 @@ export function CharacterDetailPage() {
 
   return (
     <div className="space-y-4">
-      <div className='mb-2'>
-        <Link to="/" className="text-sm text-ink-muted hover:text-accent-deep">
-          ← Back to library
-        </Link>
-      </div>
+      {back}
       <div className="grid gap-6 md:grid-cols-[280px_1fr]">
         <aside className="space-y-4">
-          <div className="overflow-hidden rounded-card border border-line bg-surface">
+          <div className="overflow-hidden rounded-[var(--radius-xl-m3)] bg-surface">
             {ch.hasAvatar ? (
               <img src={avatarUrl(ch.id, ch.updatedAt)} alt={ch.name} className="w-full" />
             ) : (
               <Monogram name={ch.name} className="aspect-[2/3] w-full" />
             )}
           </div>
-          <div className="space-y-2 rounded-card border border-line bg-surface p-4 text-sm">
-            <h1 className="font-display text-xl leading-snug">{ch.name}</h1>
+          <Section as="div" className="space-y-2 text-sm">
+            <h1 className="font-display text-2xl leading-snug">{ch.name}</h1>
             {ch.creator && <p className="text-ink-muted">by {ch.creator}</p>}
             <div className="flex flex-wrap gap-1.5 pt-1">
               <Badge tone="accent">{ch.spec === 'chara_card_v3' ? 'V3' : 'V2'}</Badge>
@@ -93,69 +132,64 @@ export function CharacterDetailPage() {
               ))}
             </div>
             <dl className="space-y-1 pt-2 text-xs text-ink-muted">
-              <div>imported {ch.createdAt}</div>
-              <div>
+              <div>imported {formatDate(ch.createdAt)}</div>
+              <div className="break-all">
                 source: <span className="font-mono">{ch.originalFilename}</span>
               </div>
             </dl>
-            <div className="flex gap-2 pt-2">
-              <a
-                href={characterExportUrl(ch.id)}
-                className="flex-1 rounded-lg bg-accent px-3 py-1.5 text-center text-white hover:bg-accent-deep"
-              >
+            <div className="flex flex-col gap-2 pt-3">
+              <Button variant="filled" icon="download" href={characterExportUrl(ch.id)} download>
                 Export
-              </a>
+              </Button>
+              <div className="flex gap-2">
+                <Button variant="tonal" icon="code" className="flex-1" onClick={() => setShowRaw(true)}>
+                  Raw JSON
+                </Button>
+                <Button
+                  variant="outlined"
+                  icon="delete"
+                  className="danger-button"
+                  disabled={remove.isPending}
+                  onClick={() => {
+                    if (
+                      confirm(
+                        `Remove "${ch.name}" from the library? The original file in the watch folder is not touched.`,
+                      )
+                    ) {
+                      remove.mutate();
+                    }
+                  }}
+                >
+                  Delete
+                </Button>
+              </div>
             </div>
-            <div className="flex gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowRaw(true)}
-                className="flex-1 rounded-lg border border-line px-3 py-1.5 hover:border-accent/50"
-              >
-                Raw JSON
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (confirm(`Remove "${ch.name}" from the library? The original file in the watch folder is not touched.`)) {
-                    remove.mutate();
-                  }
-                }}
-                className="rounded-lg border border-danger/40 px-3 py-1.5 text-danger hover:bg-danger/10"
-              >
-                Delete
-              </button>
-            </div>
-          </div>
+          </Section>
           {ch.lorebooks.length > 0 && (
-            <div className="rounded-card border border-line bg-surface p-4">
-              <h2 className="mb-2 font-display">Lorebooks</h2>
+            <Section as="div">
+              <h2 className="mb-2 font-display text-lg">Lorebooks</h2>
               <ul className="space-y-2 text-sm">
                 {ch.lorebooks.map((lb) => (
                   <li key={lb.id}>
                     <Link
                       to={`/lorebooks/${lb.id}`}
-                      className="flex items-center justify-between rounded-lg border border-line px-3 py-2 hover:border-accent/50"
+                      className="flex items-center gap-2 rounded-card bg-surface-2 px-3 py-2 transition-colors hover:bg-surface-3"
                     >
-                      <span>{lb.name}</span>
+                      <Icon name="menu_book" />
+                      <span className="min-w-0 flex-1 truncate">{lb.name}</span>
                       <span className="text-xs text-ink-muted">{lb.entryCount} entries</span>
                     </Link>
                   </li>
                 ))}
               </ul>
-            </div>
+            </Section>
           )}
-          <div className="rounded-card border border-line bg-surface p-4">
+          <Section as="div">
             <div className="mb-2 flex items-center justify-between">
-              <h2 className="font-display">Personas</h2>
-              <button
-                type="button"
-                onClick={() => setShowPersonaLink(true)}
-                className="rounded-lg border border-line px-2.5 py-1 text-xs hover:border-accent/50"
-              >
+              <h2 className="font-display text-lg">Personas</h2>
+              <Button variant="tonal" size="extra-small" icon="link" onClick={() => setShowPersonaLink(true)}>
                 Link persona
-              </button>
+              </Button>
             </div>
             {ch.personas.length === 0 ? (
               <p className="text-xs text-ink-muted">No personas connected.</p>
@@ -165,9 +199,9 @@ export function CharacterDetailPage() {
                   <li key={p.id}>
                     <Link
                       to={`/personas/${p.id}`}
-                      className="flex items-center gap-2.5 rounded-lg border border-line px-3 py-2 hover:border-accent/50"
+                      className="flex items-center gap-2.5 rounded-card bg-surface-2 px-3 py-2 transition-colors hover:bg-surface-3"
                     >
-                      <span className="h-8 w-8 shrink-0 overflow-hidden rounded-full bg-surface-2">
+                      <span className="h-8 w-8 shrink-0 overflow-hidden rounded-full bg-surface-3">
                         {p.hasAvatar ? (
                           <img
                             src={personaAvatarUrl(p.id, '')}
@@ -185,11 +219,12 @@ export function CharacterDetailPage() {
                 ))}
               </ul>
             )}
-          </div>
+          </Section>
         </aside>
 
         <section className="min-w-0 space-y-3">
           <Segmented
+            label="Character view"
             options={[
               { value: 'card', label: 'Card' },
               { value: 'chats', label: chatCount > 0 ? `Chats (${chatCount})` : 'Chats' },
@@ -208,14 +243,15 @@ export function CharacterDetailPage() {
                 />
               ))}
               <GreetingsSection greetings={ch.alternateGreetings} renderHtml={renderHtml} />
-              <details className="rounded-card border border-line bg-surface">
-                <summary className="cursor-pointer px-4 py-3 font-display">
+              <details className="group overflow-hidden rounded-[var(--radius-xl-m3)] bg-surface">
+                <summary className="flex cursor-pointer list-none items-center gap-2 px-5 py-3 font-display">
+                  <Icon name="chevron_right" className="transition-transform group-open:rotate-90" />
                   Extensions{' '}
                   {Object.keys(ch.extensions).length === 0 && (
                     <span className="text-xs font-sans text-ink-muted">(empty)</span>
                   )}
                 </summary>
-                <pre className="overflow-x-auto border-t border-line bg-surface-2 p-4 font-mono text-xs">
+                <pre className="overflow-x-auto bg-surface-2 p-5 font-mono text-xs">
                   {JSON.stringify(ch.extensions, null, 2)}
                 </pre>
               </details>
@@ -256,32 +292,28 @@ function FieldSection({
   value: string;
   renderHtml: boolean;
 }) {
-  const [copied, setCopied] = useState(false);
   const empty = !value.trim();
   // Every field is shown and foldable; empty ones start folded.
   return (
-    <details open={!empty} className="group rounded-card border border-line bg-surface">
-      <summary className="flex cursor-pointer items-center justify-between px-4 py-3">
-        <span className="font-display">
+    <details open={!empty} className="group overflow-hidden rounded-[var(--radius-xl-m3)] bg-surface">
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-5 py-2.5">
+        <Icon name="chevron_right" className="transition-transform group-open:rotate-90" />
+        <span className="flex-1 font-display">
           {label} {empty && <span className="font-sans text-xs text-ink-muted">(empty)</span>}
         </span>
         {!empty && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              void navigator.clipboard.writeText(value).then(() => {
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1200);
-              });
-            }}
-            className="rounded-md border border-line px-2 py-0.5 text-xs text-ink-muted hover:border-accent/50"
-          >
-            {copied ? 'copied ✓' : 'copy'}
-          </button>
+          <SummaryActions>
+            <IconButton
+              icon="content_copy"
+              label={`Copy ${label}`}
+              onClick={() => {
+                void navigator.clipboard.writeText(value).then(() => toast(`${label} copied`));
+              }}
+            />
+          </SummaryActions>
         )}
       </summary>
-      <div className="border-t border-line px-4 py-3 text-sm leading-relaxed">
+      <div className="px-5 pb-4 pt-1 text-sm leading-relaxed">
         {empty ? (
           <span className="text-xs text-ink-muted">This field is empty.</span>
         ) : (
@@ -315,6 +347,7 @@ function ChatsSection({ characterId }: { characterId: number }) {
     mutationFn: (file: File) => api.uploadChat(characterId, file),
     onSuccess: () => {
       setError(null);
+      toast('Chat uploaded');
       void invalidate();
     },
     onError: (e) => setError(String(e instanceof Error ? e.message : e)),
@@ -330,7 +363,10 @@ function ChatsSection({ characterId }: { characterId: number }) {
   });
   const remove = useMutation({
     mutationFn: (chatId: number) => api.deleteChat(chatId),
-    onSuccess: () => void invalidate(),
+    onSuccess: () => {
+      toast('Chat deleted');
+      void invalidate();
+    },
   });
 
   const onPick = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -347,17 +383,17 @@ function ChatsSection({ characterId }: { characterId: number }) {
   const items = chats.data ?? [];
 
   return (
-    <div className="rounded-card border border-line bg-surface">
-      <div className="flex items-center justify-between border-b border-line px-4 py-3">
-        <h2 className="font-display">Chats</h2>
-        <button
-          type="button"
+    <Section as="div" className="space-y-3">
+      <div className="flex items-center justify-between">
+        <h2 className="font-display text-lg">Chats</h2>
+        <Button
+          variant="tonal"
+          icon="upload"
           onClick={() => fileInput.current?.click()}
           disabled={upload.isPending}
-          className="rounded-md border border-line px-2.5 py-1 text-xs hover:border-accent/50 disabled:opacity-50"
         >
           {upload.isPending ? 'Uploading…' : 'Upload .jsonl'}
-        </button>
+        </Button>
         <input
           ref={fileInput}
           type="file"
@@ -366,13 +402,15 @@ function ChatsSection({ characterId }: { characterId: number }) {
           onChange={onPick}
         />
       </div>
-      <div className="px-4 py-3 text-sm">
+      <div className="text-sm">
         {error && (
-          <p className="mb-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">
+          <p className="mb-3 rounded-card bg-danger-container px-3 py-2 text-xs text-on-danger-container">
             {error}
           </p>
         )}
-        {items.length === 0 ? (
+        {chats.isLoading ? (
+          <RowsSkeleton rows={3} />
+        ) : items.length === 0 ? (
           <p className="text-xs text-ink-muted">
             No chats yet. Upload a SillyTavern .jsonl backup to view it here.
           </p>
@@ -381,8 +419,9 @@ function ChatsSection({ characterId }: { characterId: number }) {
             {items.map((chat) => (
               <li
                 key={chat.id}
-                className="flex items-center gap-2 rounded-lg border border-line px-3 py-2"
+                className="flex items-center gap-1 rounded-card bg-surface-2 py-1.5 pl-3 pr-1"
               >
+                <Icon name="chat" className="mr-1 text-ink-muted" />
                 <Link
                   to={`/characters/${characterId}/chats/${chat.id}`}
                   className="min-w-0 flex-1 hover:text-accent-deep"
@@ -395,34 +434,22 @@ function ChatsSection({ characterId }: { characterId: number }) {
                     {chat.createDate && <> · {chat.createDate}</>}
                   </div>
                 </Link>
-                <button
-                  type="button"
-                  onClick={() => onRename(chat.id, chat.originalFilename)}
-                  className="rounded-md border border-line px-2 py-0.5 text-xs hover:border-accent/50"
-                >
-                  Rename
-                </button>
-                <a
-                  href={chatDownloadUrl(chat.id)}
-                  className="rounded-md border border-line px-2 py-0.5 text-xs hover:border-accent/50"
-                >
-                  Download
-                </a>
-                <button
-                  type="button"
+                <IconButton icon="edit" label="Rename chat" onClick={() => onRename(chat.id, chat.originalFilename)} />
+                <IconButton icon="download" label="Download chat" href={chatDownloadUrl(chat.id)} />
+                <IconButton
+                  icon="delete"
+                  label="Delete chat"
+                  className="danger-icon"
                   onClick={() => {
                     if (confirm(`Delete chat "${chat.originalFilename}"?`)) remove.mutate(chat.id);
                   }}
-                  className="rounded-md border border-danger/40 px-2 py-0.5 text-xs text-danger hover:bg-danger/10"
-                >
-                  Delete
-                </button>
+                />
               </li>
             ))}
           </ul>
         )}
       </div>
-    </div>
+    </Section>
   );
 }
 
@@ -437,43 +464,34 @@ function GreetingsSection({
   const empty = greetings.length === 0;
   const current = greetings[index] ?? '';
   return (
-    <details open={!empty} className="rounded-card border border-line bg-surface">
-      <summary className="flex cursor-pointer items-center justify-between px-4 py-3">
-        <span className="font-display">
+    <details open={!empty} className="group overflow-hidden rounded-[var(--radius-xl-m3)] bg-surface">
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-5 py-2.5">
+        <Icon name="chevron_right" className="transition-transform group-open:rotate-90" />
+        <span className="flex-1 font-display">
           Alternate Greetings{' '}
           {empty && <span className="font-sans text-xs text-ink-muted">(empty)</span>}
         </span>
         {!empty && (
-          <span className="flex items-center gap-2 text-xs">
-            <button
-              type="button"
+          <SummaryActions>
+            <IconButton
+              icon="chevron_left"
+              label="Previous greeting"
               disabled={index <= 0}
-              onClick={(e) => {
-                e.preventDefault();
-                setIndex(index - 1);
-              }}
-              className="rounded-md border border-line px-2 py-0.5 disabled:opacity-40"
-            >
-              ←
-            </button>
-            <span className="text-ink-muted">
+              onClick={() => setIndex(index - 1)}
+            />
+            <span className="text-xs text-ink-muted">
               {index + 1} / {greetings.length}
             </span>
-            <button
-              type="button"
+            <IconButton
+              icon="chevron_right"
+              label="Next greeting"
               disabled={index >= greetings.length - 1}
-              onClick={(e) => {
-                e.preventDefault();
-                setIndex(index + 1);
-              }}
-              className="rounded-md border border-line px-2 py-0.5 disabled:opacity-40"
-            >
-              →
-            </button>
-          </span>
+              onClick={() => setIndex(index + 1)}
+            />
+          </SummaryActions>
         )}
       </summary>
-      <div className="border-t border-line px-4 py-3 text-sm leading-relaxed">
+      <div className="px-5 pb-4 pt-1 text-sm leading-relaxed">
         {empty ? (
           <span className="text-xs text-ink-muted">No alternate greetings.</span>
         ) : (
@@ -483,4 +501,3 @@ function GreetingsSection({
     </details>
   );
 }
-

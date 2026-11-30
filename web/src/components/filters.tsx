@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type { TagCount } from '@chartreuse/shared';
+import { M3eInputChip } from '@m3e/react/chips';
+import { M3eMenu, M3eMenuItemCheckbox, M3eMenuItem } from '@m3e/react/menu';
+import { Button, TextField } from './m3';
+
+export { Segmented } from './m3';
 
 /** Autocomplete input: type to filter known tags, pick via click/Enter. */
 export function TagSuggest({
@@ -16,6 +21,7 @@ export function TagSuggest({
 }) {
   const [text, setText] = useState('');
   const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
   const wrapRef = useRef<HTMLDivElement>(null);
 
   const needle = text.trim().toLowerCase();
@@ -28,6 +34,7 @@ export function TagSuggest({
     onAdd(tag);
     setText('');
     setOpen(false);
+    setActive(0);
   };
 
   useEffect(() => {
@@ -39,37 +46,56 @@ export function TagSuggest({
   }, []);
 
   return (
-    <div ref={wrapRef} className="relative">
-      <input
-        type="text"
+    <div
+      ref={wrapRef}
+      className="relative"
+      onFocus={() => setOpen(true)}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setActive((a) => Math.min(a + 1, matches.length - 1));
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setActive((a) => Math.max(a - 1, 0));
+        } else if (e.key === 'Escape') {
+          setOpen(false);
+        }
+      }}
+    >
+      <TextField
         value={text}
+        dense
+        className="w-full"
         placeholder={placeholder}
-        onChange={(e) => {
-          setText(e.target.value);
+        onChange={(v) => {
+          setText(v);
           setOpen(true);
+          setActive(0);
         }}
-        onFocus={() => setOpen(true)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            if (matches[0]) pick(matches[0].name);
-          } else if (e.key === 'Escape') {
-            setOpen(false);
-          }
+        onEnter={() => {
+          const m = matches[active] ?? matches[0];
+          if (m) pick(m.name);
         }}
-        className="w-full rounded-xl border border-line bg-surface px-3 py-2.5 text-sm placeholder:text-ink-muted/70 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
       />
       {open && matches.length > 0 && (
-        <ul className="absolute z-30 mt-1 max-h-64 w-full overflow-y-auto rounded-xl border border-line bg-surface py-1 shadow-lg shadow-ink/10">
-          {matches.map((t) => (
-            <li key={t.name}>
+        // Hand-built M3 menu surface: m3e-menu needs an imperative anchor, and
+        // this list must stay open while the input keeps focus.
+        <ul
+          role="listbox"
+          className="absolute z-30 mt-1 max-h-64 w-full overflow-y-auto rounded-[var(--radius-card)] bg-surface-3 py-2 shadow-lg shadow-black/20"
+        >
+          {matches.map((t, i) => (
+            <li key={t.name} role="option" aria-selected={i === active}>
               <button
                 type="button"
                 onMouseDown={(e) => {
                   e.preventDefault();
                   pick(t.name);
                 }}
-                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-surface-2"
+                onMouseEnter={() => setActive(i)}
+                className={`flex w-full items-center justify-between px-4 py-2 text-left text-sm ${
+                  i === active ? 'bg-accent/10' : ''
+                }`}
               >
                 <span>{t.name}</span>
                 <span className="text-xs text-ink-muted">{t.count}</span>
@@ -82,7 +108,7 @@ export function TagSuggest({
   );
 }
 
-/** Tag pill with a remove button. `excluded` renders the dashed "not:" variant. */
+/** Removable tag pill (M3 input chip). `excluded` renders the "not:" variant. */
 export function RemovablePill({
   tag,
   excluded = false,
@@ -93,60 +119,18 @@ export function RemovablePill({
   onRemove: () => void;
 }) {
   return (
-    <span
-      className={`inline-flex items-center gap-1 rounded-full py-0.5 pl-2.5 pr-1 text-xs ${
-        excluded
-          ? 'border border-dashed border-danger/50 text-danger'
-          : 'border border-transparent bg-accent-soft/60 text-ink'
-      }`}
+    <M3eInputChip
+      removable
+      removeLabel={`Remove ${tag}`}
+      className={`density-3 ${excluded ? 'excluded-chip' : ''}`}
+      onRemove={onRemove}
     >
-      {excluded && <span className="opacity-70">not:</span>}
-      {tag}
-      <button
-        type="button"
-        onClick={onRemove}
-        title={`Remove ${tag}`}
-        className={`flex h-4 w-4 items-center justify-center rounded-full text-[11px] leading-none ${
-          excluded ? 'hover:bg-danger/15' : 'hover:bg-accent/20'
-        }`}
-      >
-        ×
-      </button>
-    </span>
+      {excluded ? `not: ${tag}` : tag}
+    </M3eInputChip>
   );
 }
 
-/** Segmented control. */
-export function Segmented<T extends string>({
-  options,
-  value,
-  onChange,
-}: {
-  options: { value: T; label: string }[];
-  value: T;
-  onChange: (v: T) => void;
-}) {
-  return (
-    <div className="inline-flex overflow-hidden rounded-lg border border-line text-xs" role="group">
-      {options.map((opt) => (
-        <button
-          key={opt.value}
-          type="button"
-          onClick={() => onChange(opt.value)}
-          className={`px-2.5 py-1.5 transition-colors ${
-            value === opt.value
-              ? 'bg-accent-soft text-accent-deep'
-              : 'bg-surface text-ink-muted hover:text-ink'
-          }`}
-        >
-          {opt.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-/** Dropdown with checkboxes selecting which columns fulltext search applies to. */
+/** Menu with checkboxes selecting which columns fulltext search applies to. */
 export function FieldsDropdown({
   allFields,
   selected,
@@ -156,61 +140,42 @@ export function FieldsDropdown({
   selected: string[];
   onChange: (fields: string[]) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const close = (e: MouseEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener('mousedown', close);
-    return () => document.removeEventListener('mousedown', close);
-  }, []);
+  const triggerRef = useRef<HTMLSpanElement>(null);
+  const menuRef = useRef<HTMLElement & { show: (t: HTMLElement) => Promise<void> }>(null);
 
   const toggle = (f: string) => {
     onChange(selected.includes(f) ? selected.filter((x) => x !== f) : [...selected, f]);
   };
 
   return (
-    <div ref={wrapRef} className="relative">
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs hover:border-accent/50"
-      >
-        {selected.length === 0 ? 'search in: all fields' : `search in: ${selected.length} field(s)`}{' '}
-        ▾
-      </button>
-      {open && (
-        <div className="absolute z-30 mt-1 w-60 rounded-xl border border-line bg-surface p-2 shadow-lg shadow-ink/10">
-          <div className="grid gap-1">
-            {allFields.map((f) => (
-              <label
-                key={f}
-                className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-ink hover:bg-surface-2"
-              >
-                <input
-                  type="checkbox"
-                  checked={selected.includes(f)}
-                  onChange={() => toggle(f)}
-                  className="accent-(--color-accent)"
-                />
-                {f.replaceAll('_', ' ')}
-              </label>
-            ))}
-          </div>
-          {selected.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onChange([])}
-              className="mt-1 w-full rounded-md px-2 py-1 text-left text-xs text-accent-deep hover:bg-surface-2"
-            >
-              reset (search all fields)
-            </button>
-          )}
-        </div>
-      )}
-    </div>
+    <>
+      <span ref={triggerRef} className="inline-block">
+        <Button
+          variant="outlined"
+          icon="tune"
+          onClick={() => triggerRef.current && void menuRef.current?.show(triggerRef.current)}
+        >
+          {selected.length === 0 ? 'All fields' : `${selected.length} field(s)`}
+        </Button>
+      </span>
+      <M3eMenu ref={menuRef as never}>
+        {allFields.map((f) => (
+          <M3eMenuItemCheckbox
+            key={f}
+            checked={selected.includes(f)}
+            onClick={(e: Event) => {
+              e.preventDefault();
+              toggle(f);
+            }}
+          >
+            {f.replaceAll('_', ' ')}
+          </M3eMenuItemCheckbox>
+        ))}
+        {selected.length > 0 && (
+          <M3eMenuItem onClick={() => onChange([])}>Reset (search all fields)</M3eMenuItem>
+        )}
+      </M3eMenu>
+    </>
   );
 }
 
@@ -232,17 +197,16 @@ export function CommitNumberInput({
     if (clean !== value) onCommit(clean);
   };
   return (
-    <input
+    <TextField
       type="number"
       min={0}
       value={local}
       placeholder={placeholder}
-      onChange={(e) => setLocal(e.target.value)}
+      onChange={setLocal}
       onBlur={commit}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') commit();
-      }}
-      className="w-28 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs focus:border-accent focus:outline-none"
+      onEnter={commit}
+      dense
+      className="w-32"
     />
   );
 }

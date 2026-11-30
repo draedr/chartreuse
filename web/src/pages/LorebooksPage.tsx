@@ -1,15 +1,17 @@
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
 import type { LorebookSummary } from '@chartreuse/shared';
 import { api } from '../api/client';
+import { Select } from '../components/m3';
+import { CardGridSkeleton } from '../components/skeletons';
 import {
   Badge,
   EmptyState,
-  LoadingState,
   Pagination,
   SearchBar,
   Snippet,
   ViewToggle,
+  formatDate,
   useViewMode,
 } from '../components/ui';
 
@@ -40,6 +42,7 @@ export function LorebooksPage() {
   const list = useQuery({
     queryKey: ['lorebooks', queryParams.toString()],
     queryFn: () => api.lorebooks(queryParams),
+    placeholderData: keepPreviousData,
   });
   const [view, setView] = useViewMode('chartreuse-view-lorebooks', 'list');
 
@@ -54,32 +57,35 @@ export function LorebooksPage() {
             placeholder="Search names, entry keys, content…"
           />
         </div>
-        <select
+        <Select
+          label="Origin"
+          className="w-40"
           value={origin}
-          onChange={(e) => update({ origin: e.target.value || null })}
-          className="rounded-lg border border-line bg-surface px-2 py-1.5 text-sm"
-        >
-          <option value="">origin: all</option>
-          <option value="standalone">standalone</option>
-          <option value="embedded">embedded</option>
-        </select>
-        <select
+          onChange={(v) => update({ origin: v || null })}
+          options={[
+            { value: '', label: 'All' },
+            { value: 'standalone', label: 'Standalone' },
+            { value: 'embedded', label: 'Embedded' },
+          ]}
+        />
+        <Select
+          label="Sort by"
+          className="w-48"
           value={sort}
-          onChange={(e) => update({ sort: e.target.value || null })}
-          className="rounded-lg border border-line bg-surface px-2 py-1.5 text-sm"
-          title="Sort lorebooks"
-        >
-          <option value="">{q ? 'SORT: relevance' : 'SORT: name'}</option>
-          {q && <option value="name">SORT: name</option> }
-          <option value="created_at">SORT: newest import</option>
-          <option value="updated_at">SORT: recently updated</option>
-          <option value="entry_count">SORT: entry count</option>
-          <option value="text_length">SORT: total length</option>
-        </select>
+          onChange={(v) => update({ sort: v || null })}
+          options={[
+            { value: '', label: q ? 'Relevance' : 'Name' },
+            ...(q ? [{ value: 'name', label: 'Name' }] : []),
+            { value: 'created_at', label: 'Newest import' },
+            { value: 'updated_at', label: 'Recently updated' },
+            { value: 'entry_count', label: 'Entry count' },
+            { value: 'text_length', label: 'Total length' },
+          ]}
+        />
         <ViewToggle mode={view} onChange={setView} />
       </div>
 
-      {list.isLoading && <LoadingState />}
+      {list.isLoading && <CardGridSkeleton view={view} count={12} variant="compact" />}
       {list.isError && <EmptyState title="Could not load lorebooks" hint={String(list.error)} />}
       {list.data && list.data.items.length === 0 && (
         <EmptyState
@@ -88,19 +94,21 @@ export function LorebooksPage() {
         />
       )}
 
-      {view === 'list' ? (
-        <ul className="space-y-2">
-          {(list.data?.items ?? []).map((lb) => (
-            <LorebookRow key={lb.id} lorebook={lb} />
-          ))}
-        </ul>
-      ) : (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {(list.data?.items ?? []).map((lb) => (
-            <LorebookTile key={lb.id} lorebook={lb} />
-          ))}
-        </div>
-      )}
+      <div className={`transition-opacity ${list.isPlaceholderData ? 'opacity-60' : ''}`}>
+        {view === 'list' ? (
+          <ul className="space-y-2">
+            {(list.data?.items ?? []).map((lb) => (
+              <LorebookRow key={lb.id} lorebook={lb} />
+            ))}
+          </ul>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {(list.data?.items ?? []).map((lb) => (
+              <LorebookTile key={lb.id} lorebook={lb} />
+            ))}
+          </div>
+        )}
+      </div>
 
       {list.data && (
         <Pagination
@@ -137,17 +145,14 @@ function CharacterLink({ lorebook: lb }: { lorebook: LorebookSummary }) {
 function LorebookRow({ lorebook: lb }: { lorebook: LorebookSummary }) {
   return (
     <li>
-      <Link
-        to={`/lorebooks/${lb.id}`}
-        className="block rounded-card border border-line bg-surface px-4 py-3 transition-shadow hover:shadow-md hover:shadow-ink/5"
-      >
+      <Link to={`/lorebooks/${lb.id}`} className="m3-tile block px-4 py-3">
         <div className="flex flex-wrap items-center gap-3">
           <span className="font-display">{lb.name}</span>
           <Badge tone={lb.origin === 'standalone' ? 'accent' : 'neutral'}>{lb.origin}</Badge>
           <span className="text-xs text-ink-muted">{lb.entryCount} entries</span>
           <span className="text-xs text-ink-muted">{formatLength(lb.textLength)} chars</span>
           <CharacterLink lorebook={lb} />
-          <span className="ml-auto text-xs text-ink-muted">updated {lb.updatedAt}</span>
+          <span className="ml-auto text-xs text-ink-muted">updated {formatDate(lb.updatedAt)}</span>
         </div>
         {lb.snippet && (
           <p className="mt-1 line-clamp-2 text-xs">
@@ -161,10 +166,7 @@ function LorebookRow({ lorebook: lb }: { lorebook: LorebookSummary }) {
 
 function LorebookTile({ lorebook: lb }: { lorebook: LorebookSummary }) {
   return (
-    <Link
-      to={`/lorebooks/${lb.id}`}
-      className="flex flex-col gap-2 rounded-card border border-line bg-surface p-4 transition-shadow hover:shadow-md hover:shadow-ink/5"
-    >
+    <Link to={`/lorebooks/${lb.id}`} className="m3-tile flex flex-col gap-2 p-4">
       <span className="font-display leading-tight">{lb.name}</span>
       <div className="flex flex-wrap items-center gap-2">
         <Badge tone={lb.origin === 'standalone' ? 'accent' : 'neutral'}>{lb.origin}</Badge>
@@ -178,7 +180,7 @@ function LorebookTile({ lorebook: lb }: { lorebook: LorebookSummary }) {
       )}
       <div className="mt-auto flex items-center justify-between pt-1">
         <CharacterLink lorebook={lb} />
-        <span className="text-[11px] text-ink-muted">updated {lb.updatedAt}</span>
+        <span className="text-[11px] text-ink-muted">updated {formatDate(lb.updatedAt)}</span>
       </div>
     </Link>
   );

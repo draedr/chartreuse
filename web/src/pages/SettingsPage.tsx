@@ -1,18 +1,28 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { M3eThemeIcon } from '@m3e/react/theme';
 import { api } from '../api/client';
-import { useTheme } from '../components/ui';
+import { Section } from '../components/ui';
+import { Segmented } from '../components/filters';
+import { Button, Icon, Select, Switch, TextField, toast } from '../components/m3';
+import { SettingsSkeleton } from '../components/skeletons';
+import {
+  DEFAULT_THEME,
+  SEED_PRESETS,
+  useAppTheme,
+  type ColorScheme,
+  type ContrastLevel,
+  type ThemeVariant,
+} from '../theme/ThemeProvider';
 
 export function SettingsPage() {
   const queryClient = useQueryClient();
-  const [dark, toggleTheme] = useTheme();
   const settings = useQuery({ queryKey: ['settings'], queryFn: api.settings });
 
   const [cardsDir, setCardsDir] = useState('');
   const [lorebooksDir, setLorebooksDir] = useState('');
   const [cronCards, setCronCards] = useState('');
   const [cronLorebooks, setCronLorebooks] = useState('');
-  const [message, setMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (settings.data) {
@@ -32,14 +42,15 @@ export function SettingsPage() {
         scanCronLorebooks: cronLorebooks,
       }),
     onSuccess: () => {
-      setMessage('Saved — watchers restarted.');
+      toast('Saved — watchers restarted');
       void queryClient.invalidateQueries({ queryKey: ['settings'] });
     },
-    onError: (err) => setMessage(`Failed: ${String(err)}`),
+    onError: (err) => toast(`Failed: ${err instanceof Error ? err.message : String(err)}`),
   });
   const reindex = useMutation({
     mutationFn: api.reindex,
-    onSuccess: () => setMessage('Search index rebuilt.'),
+    onSuccess: () => toast('Search index rebuilt'),
+    onError: (err) => toast(`Failed: ${err instanceof Error ? err.message : String(err)}`),
   });
   const setRenderHtml = useMutation({
     mutationFn: (renderHtml: boolean) => api.putSettings({ renderHtml }),
@@ -51,7 +62,11 @@ export function SettingsPage() {
 
   return (
     <div className="mx-auto max-w-2xl space-y-6">
-      <h1 className="font-display text-2xl">Settings</h1>
+      <h1 className="font-display text-3xl">Settings</h1>
+
+      <AppearanceSection />
+
+      {settings.isLoading && <SettingsSkeleton />}
 
       {counts && (
         <div className="grid grid-cols-3 gap-3">
@@ -61,132 +76,208 @@ export function SettingsPage() {
         </div>
       )}
 
-      <section className="space-y-4 rounded-card border border-line bg-surface p-5">
-        <h2 className="font-display text-lg">Watch folders</h2>
-        <p className="text-xs text-ink-muted">
-          Files dropped into these folders are imported automatically. When running in Docker these
-          are <em>container</em> paths — change the host side via the bind mounts in
-          docker-compose.yml.
-        </p>
-        <Field label="Character cards folder (.png / .json)">
-          <input
-            value={cardsDir}
-            onChange={(e) => setCardsDir(e.target.value)}
-            className="w-full rounded-lg border border-line bg-paper px-3 py-2 font-mono text-xs focus:border-accent focus:outline-none"
-          />
-        </Field>
-        <Field label="Lorebooks folder (.json)">
-          <input
-            value={lorebooksDir}
-            onChange={(e) => setLorebooksDir(e.target.value)}
-            className="w-full rounded-lg border border-line bg-paper px-3 py-2 font-mono text-xs focus:border-accent focus:outline-none"
-          />
-        </Field>
-        <Field label="Full scan schedule — cards (cron)">
-          <input
-            value={cronCards}
-            onChange={(e) => setCronCards(e.target.value)}
-            className="w-full rounded-lg border border-line bg-paper px-3 py-2 font-mono text-xs focus:border-accent focus:outline-none"
-          />
-        </Field>
-        <Field label="Full scan schedule — lorebooks (cron)">
-          <input
-            value={cronLorebooks}
-            onChange={(e) => setCronLorebooks(e.target.value)}
-            className="w-full rounded-lg border border-line bg-paper px-3 py-2 font-mono text-xs focus:border-accent focus:outline-none"
-          />
-        </Field>
-        <p className="text-xs text-ink-muted">
-          Schedules use standard cron syntax (e.g. <code>*/5 * * * *</code> = every 5 minutes).
-        </p>
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => save.mutate()}
-            disabled={save.isPending}
-            className="rounded-lg bg-accent px-4 py-2 text-sm text-white hover:bg-accent-deep disabled:opacity-50"
-          >
-            {save.isPending ? 'Saving…' : 'Save & restart watchers'}
-          </button>
-          {message && <span className="text-xs text-ink-muted">{message}</span>}
-        </div>
-      </section>
+      {settings.data && (
+        <>
+          <Section className="space-y-4">
+            <h2 className="font-display text-xl">Watch folders</h2>
+            <p className="text-xs text-ink-muted">
+              Files dropped into these folders are imported automatically. When running in Docker
+              these are <em>container</em> paths — change the host side via the bind mounts in
+              docker-compose.yml.
+            </p>
+            <TextField
+              label="Character cards folder (.png / .json)"
+              value={cardsDir}
+              onChange={setCardsDir}
+              mono
+              className="w-full"
+            />
+            <TextField
+              label="Lorebooks folder (.json)"
+              value={lorebooksDir}
+              onChange={setLorebooksDir}
+              mono
+              className="w-full"
+            />
+            <div className="grid gap-4 sm:grid-cols-2">
+              <TextField
+                label="Scan schedule — cards"
+                value={cronCards}
+                onChange={setCronCards}
+                mono
+                hint="cron syntax"
+                className="w-full"
+              />
+              <TextField
+                label="Scan schedule — lorebooks"
+                value={cronLorebooks}
+                onChange={setCronLorebooks}
+                mono
+                hint="cron syntax"
+                className="w-full"
+              />
+            </div>
+            <p className="text-xs text-ink-muted">
+              Schedules use standard cron syntax (e.g. <code>*/5 * * * *</code> = every 5 minutes).
+            </p>
+            <Button variant="filled" icon="check" onClick={() => save.mutate()} disabled={save.isPending}>
+              {save.isPending ? 'Saving…' : 'Save & restart watchers'}
+            </Button>
+          </Section>
 
-      <section className="flex items-center justify-between rounded-card border border-line bg-surface p-5">
-        <div>
-          <h2 className="font-display text-lg">Appearance</h2>
-          <p className="text-xs text-ink-muted">Warm ivory or warm charcoal.</p>
-        </div>
-        <button
-          type="button"
-          onClick={toggleTheme}
-          className="rounded-lg border border-line px-4 py-2 text-sm hover:border-accent/50"
-        >
-          {dark ? '☀️ Switch to light' : '🌙 Switch to dark'}
-        </button>
-      </section>
+          <Section className="flex items-center justify-between gap-4">
+            <div>
+              <h2 className="font-display text-xl">Content rendering</h2>
+              <p className="text-xs text-ink-muted">
+                Render markdown and HTML in card fields and chat messages. Leave off to show the raw
+                text — only enable for content you trust, since cards can embed arbitrary HTML.
+              </p>
+            </div>
+            <Switch
+              label="Render markdown and HTML"
+              checked={renderHtml}
+              disabled={setRenderHtml.isPending}
+              onChange={(v) => setRenderHtml.mutate(v)}
+            />
+          </Section>
 
-      <section className="flex items-center justify-between gap-4 rounded-card border border-line bg-surface p-5">
-        <div>
-          <h2 className="font-display text-lg">Content rendering</h2>
-          <p className="text-xs text-ink-muted">
-            Render markdown and HTML in card fields and chat messages. Leave off to show the raw
-            text — only enable for content you trust, since cards can embed arbitrary HTML.
-          </p>
-        </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={renderHtml}
-          disabled={setRenderHtml.isPending}
-          onClick={() => setRenderHtml.mutate(!renderHtml)}
-          className={`relative h-6 w-11 shrink-0 rounded-full transition-colors disabled:opacity-50 ${
-            renderHtml ? 'bg-accent' : 'bg-line'
-          }`}
-          title={renderHtml ? 'Rendering enabled' : 'Rendering disabled'}
-        >
-          <span
-            className={`absolute top-0.5 h-5 w-5 rounded-full bg-white transition-all ${
-              renderHtml ? 'left-[22px]' : 'left-0.5'
-            }`}
-          />
-        </button>
-      </section>
-
-      <section className="flex items-center justify-between rounded-card border border-line bg-surface p-5">
-        <div>
-          <h2 className="font-display text-lg">Search index</h2>
-          <p className="text-xs text-ink-muted">
-            Rebuild the fulltext index if search results ever look stale.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => reindex.mutate()}
-          disabled={reindex.isPending}
-          className="rounded-lg border border-line px-4 py-2 text-sm hover:border-accent/50 disabled:opacity-50"
-        >
-          {reindex.isPending ? 'Rebuilding…' : 'Rebuild index'}
-        </button>
-      </section>
+          <Section className="flex items-center justify-between gap-4">
+            <div>
+              <h2 className="font-display text-xl">Search index</h2>
+              <p className="text-xs text-ink-muted">
+                Rebuild the fulltext index if search results ever look stale.
+              </p>
+            </div>
+            <Button
+              variant="outlined"
+              icon="refresh"
+              onClick={() => reindex.mutate()}
+              disabled={reindex.isPending}
+            >
+              {reindex.isPending ? 'Rebuilding…' : 'Rebuild index'}
+            </Button>
+          </Section>
+        </>
+      )}
     </div>
   );
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
+/** Theme mode + dynamic color seed (+ palette variant / contrast). Stored per browser. */
+function AppearanceSection() {
+  const { prefs, update } = useAppTheme();
+  const isPreset = SEED_PRESETS.some((p) => p.color.toLowerCase() === prefs.seed.toLowerCase());
+
   return (
-    <label className="block space-y-1.5">
-      <span className="text-sm">{label}</span>
+    <Section className="space-y-5">
+      <div>
+        <h2 className="font-display text-xl">Appearance</h2>
+        <p className="text-xs text-ink-muted">
+          Material 3 dynamic color: every surface and accent is derived from the seed color.
+          Saved in this browser.
+        </p>
+      </div>
+
+      <Row label="Mode">
+        <Segmented<ColorScheme>
+          label="Color mode"
+          value={prefs.scheme}
+          onChange={(scheme) => update({ scheme })}
+          options={[
+            { value: 'light', label: 'Light', icon: 'light_mode' },
+            { value: 'dark', label: 'Dark', icon: 'dark_mode' },
+            { value: 'auto', label: 'System' },
+          ]}
+        />
+      </Row>
+
+      <Row label="Color">
+        <div className="flex flex-wrap items-center gap-2">
+          {SEED_PRESETS.map((p) => {
+            const active = p.color.toLowerCase() === prefs.seed.toLowerCase();
+            return (
+              <button
+                key={p.color}
+                type="button"
+                title={p.name}
+                aria-label={`${p.name} theme`}
+                aria-pressed={active}
+                onClick={() => update({ seed: p.color })}
+                className={`rounded-full p-0.5 transition-all ${
+                  active ? 'ring-2 ring-accent ring-offset-2 ring-offset-surface' : 'hover:scale-110'
+                }`}
+              >
+                <M3eThemeIcon color={p.color} variant={prefs.variant} className="block h-10 w-10" />
+              </button>
+            );
+          })}
+          <label
+            title="Custom color"
+            className={`relative flex h-11 w-11 cursor-pointer items-center justify-center rounded-full bg-surface-3 text-ink-muted transition-all hover:scale-110 ${
+              !isPreset ? 'ring-2 ring-accent ring-offset-2 ring-offset-surface' : ''
+            }`}
+            style={!isPreset ? { backgroundColor: prefs.seed } : undefined}
+          >
+            {isPreset && <Icon name="palette" />}
+            <input
+              type="color"
+              value={prefs.seed}
+              aria-label="Custom theme color"
+              onChange={(e) => update({ seed: e.target.value })}
+              className="absolute inset-0 cursor-pointer opacity-0"
+            />
+          </label>
+          <span className="ml-1 font-mono text-xs text-ink-muted">{prefs.seed}</span>
+        </div>
+      </Row>
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Select
+          label="Palette style"
+          value={prefs.variant}
+          onChange={(v) => update({ variant: v as ThemeVariant })}
+          options={[
+            { value: 'tonal-spot', label: 'Tonal spot (default)' },
+            { value: 'vibrant', label: 'Vibrant' },
+            { value: 'expressive', label: 'Expressive' },
+            { value: 'fidelity', label: 'Fidelity' },
+            { value: 'content', label: 'Content' },
+            { value: 'neutral', label: 'Neutral' },
+          ]}
+        />
+        <Select
+          label="Contrast"
+          value={prefs.contrast}
+          onChange={(v) => update({ contrast: v as ContrastLevel })}
+          options={[
+            { value: 'standard', label: 'Standard' },
+            { value: 'medium', label: 'Medium' },
+            { value: 'high', label: 'High' },
+          ]}
+        />
+      </div>
+
+      <Button variant="text" icon="refresh" onClick={() => update(DEFAULT_THEME)}>
+        Reset to default
+      </Button>
+    </Section>
+  );
+}
+
+function Row({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+      <span className="w-16 text-sm font-medium">{label}</span>
       {children}
-    </label>
+    </div>
   );
 }
 
 function Stat({ label, value }: { label: string; value: number }) {
   return (
-    <div className="rounded-card border border-line bg-surface p-4 text-center">
-      <div className="font-display text-2xl text-accent-deep">{value}</div>
-      <div className="text-xs text-ink-muted">{label}</div>
+    <div className="rounded-[var(--radius-xl-m3)] bg-primary-container p-4 text-center text-on-primary-container">
+      <div className="font-display text-3xl">{value}</div>
+      <div className="text-xs opacity-80">{label}</div>
     </div>
   );
 }
