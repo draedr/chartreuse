@@ -65,7 +65,7 @@ export function personasRoutes(ctx: AppContext): Hono {
     group_id: p.groupId,
     group_name: db.schema.personaGroups.name,
     group_color: db.schema.personaGroups.color,
-    character_count: sql<number>`(select count(*)::int from persona_characters pc where pc.persona_id = ${p.id})`,
+    character_count: sql<number>`(select count(*)::int from persona_characters pc where pc.persona_id = "personas"."id")`,
   };
 
   const getPersonaRow = async (id: number) => {
@@ -340,7 +340,7 @@ export function personaGroupsRoutes(ctx: AppContext): Hono {
         id: db.schema.personaGroups.id,
         name: db.schema.personaGroups.name,
         color: db.schema.personaGroups.color,
-        persona_count: sql<number>`(select count(*)::int from personas p where p.group_id = ${db.schema.personaGroups.id})`,
+        persona_count: sql<number>`(select count(*)::int from personas p where p.group_id = "persona_groups"."id")`,
       })
       .from(db.schema.personaGroups)
       .orderBy(sql`lower(${db.schema.personaGroups.name})`);

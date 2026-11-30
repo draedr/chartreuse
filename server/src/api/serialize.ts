@@ -22,7 +22,7 @@ export function toCharacterSummary(row: Row, tags: string[]): CharacterSummary {
     creator: row.creator,
     tags,
     spec: row.spec as Spec,
-    hasAvatar: !!row.has_avatar,
+    hasAvatar: !!(row.has_avatar ?? row.hasAvatar),
     hasLorebook: !!row.has_lorebook,
     textLength: row.text_length ?? 0,
     createdAt: row.created_at,
@@ -46,7 +46,7 @@ export function toCharacterDetail(
     tags,
     spec: row.spec as Spec,
     specVersion: row.spec_version ?? row.specVersion,
-    hasAvatar: !!row.has_avatar,
+    hasAvatar: !!(row.has_avatar ?? row.hasAvatar),
     hasLorebook: lorebooks.length > 0,
     textLength: row.text_length ?? row.textLength ?? 0,
     createdAt: row.created_at ?? row.createdAt,
@@ -180,7 +180,7 @@ export function toPersonaSummary(row: Row): PersonaSummary {
     id: row.id,
     name: row.name,
     subtitle: row.subtitle ?? '',
-    hasAvatar: !!row.has_avatar,
+    hasAvatar: !!(row.has_avatar ?? row.hasAvatar),
     group: rowGroup(row),
     characterCount: row.character_count ?? 0,
     descriptionSnippet:
@@ -213,7 +213,7 @@ function toCharacterPersonaRef(row: Row): CharacterPersonaRef {
   return {
     id: row.id,
     name: row.name,
-    hasAvatar: !!row.has_avatar,
+    hasAvatar: !!(row.has_avatar ?? row.hasAvatar),
     group:
       row.group_name != null ? { name: row.group_name, color: row.group_color } : null,
   };

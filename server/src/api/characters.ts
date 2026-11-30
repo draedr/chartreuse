@@ -217,7 +217,7 @@ export function charactersRoutes(ctx: AppContext): Hono {
         id: db.schema.lorebooks.id,
         name: db.schema.lorebooks.name,
         origin: db.schema.lorebooks.origin,
-        entry_count: sql<number>`(select count(*)::int from lorebook_entries le where le.lorebook_id = ${db.schema.lorebooks.id})`,
+        entry_count: sql<number>`(select count(*)::int from lorebook_entries le where le.lorebook_id = "lorebooks"."id")`,
       })
       .from(db.schema.lorebooks)
       .where(eq(db.schema.lorebooks.characterId, id))

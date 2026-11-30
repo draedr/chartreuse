@@ -74,8 +74,8 @@ export function lorebooksRoutes(ctx: AppContext): Hono {
     const sortKey = p.sort ?? (match ? 'relevance' : 'name');
     const order = p.order ?? (sortKey === 'name' ? 'asc' : 'desc');
 
-    const entryCount = sql<number>`(select count(*)::int from lorebook_entries le where le.lorebook_id = ${lb.id})`;
-    const textLength = sql<number>`(select coalesce(sum(length(le.content)), 0)::int from lorebook_entries le where le.lorebook_id = ${lb.id})`;
+    const entryCount = sql<number>`(select count(*)::int from lorebook_entries le where le.lorebook_id = "lorebooks"."id")`;
+    const textLength = sql<number>`(select coalesce(sum(length(le.content)), 0)::int from lorebook_entries le where le.lorebook_id = "lorebooks"."id")`;
 
     const rank =
       match !== null
